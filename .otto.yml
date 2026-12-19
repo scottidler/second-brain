@@ -19,9 +19,9 @@ otto:
 
 tasks:
   lint:
-    help: "Run whitespace linting"
+    help: "Check for trailing whitespace (fails, changes nothing)"
     bash: |
-      whitespace -r
+      whitespace -r --check
 
   bloat:
     help: "Fail if any source file exceeds BLOAT_MAX_LINES (default 1500)"
