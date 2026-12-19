@@ -38,6 +38,12 @@ const BLOCKED_TITLE_INDICATORS: &[&str] = &[
     "search code, repositories, users, issues, pull requests",
 ];
 
+/// Login-wall titles. Prefix match only: "How to sign in to X" is a real title.
+const LOGIN_WALL_TITLE_PREFIXES: &[&str] = &["log in with", "log in to", "sign in with", "sign in to"];
+
+/// Login-wall titles that are the whole title.
+const LOGIN_WALL_TITLES: &[&str] = &["log in", "sign in", "login"];
+
 /// Known block page content patterns (require short content to trigger)
 const BLOCKED_CONTENT_INDICATORS: &[&str] = &[
     "checking your browser",
@@ -48,6 +54,8 @@ const BLOCKED_CONTENT_INDICATORS: &[&str] = &[
     "captcha",
     "sucuri website firewall",
     "ddos protection by",
+    "login screen",
+    "login wall",
 ];
 
 /// Check fetched content for signs of blocked/garbage responses.
@@ -60,6 +68,15 @@ pub fn detect_blocked_content(content: &str, title: &str) -> Option<String> {
         if lower_title.contains(indicator) {
             return Some(format!("Blocked content detected in title: '{title}'"));
         }
+    }
+
+    let trimmed_title = lower_title.trim();
+    if LOGIN_WALL_TITLES.contains(&trimmed_title)
+        || LOGIN_WALL_TITLE_PREFIXES
+            .iter()
+            .any(|prefix| trimmed_title.starts_with(prefix))
+    {
+        return Some(format!("Login wall detected in title: '{title}'"));
     }
 
     // Check if content is suspiciously short combined with block indicators in the body

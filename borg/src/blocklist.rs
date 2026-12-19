@@ -149,13 +149,28 @@ pub fn domain_for(url: &str) -> String {
     }
 }
 
-/// Gate-0 check: reject if `url` is on the active blocklist. Returns
-/// `Err` with a clear reason for the caller to record as a rejection.
+/// Hosts whose pages sit behind a login. An anonymous fetch only ever sees the
+/// login screen, so Gate-0 rejects them without a fetch and without expiry.
+const AUTH_WALLED_HOST_SUFFIXES: &[&str] = &["atlassian.net"];
+
+/// Whether `domain` is one of `AUTH_WALLED_HOST_SUFFIXES` or a subdomain of one.
+pub fn is_auth_walled(domain: &str) -> bool {
+    AUTH_WALLED_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
+}
+
+/// Gate-0 check: reject if `url` is on the active blocklist or on an
+/// auth-walled host. Returns `Err` with a clear reason for the caller to
+/// record as a rejection.
 pub fn gate_0<T>(blocklist: &Blocklist, url: &str, now: DateTime<Utc>, _: T) -> Result<()>
 where
     T: Sized,
 {
     let domain = domain_for(url);
+    if is_auth_walled(&domain) {
+        bail!("gate-0: domain {domain} requires login, an anonymous fetch only sees the login page");
+    }
     if blocklist.is_blocked(&domain, now) {
         let entry = blocklist.get(&domain).expect("entry present by is_blocked");
         bail!(

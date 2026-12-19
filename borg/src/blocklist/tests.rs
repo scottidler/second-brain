@@ -50,6 +50,27 @@ fn gate_0_passes_unblocked_url() {
 }
 
 #[test]
+fn gate_0_rejects_auth_walled_subdomain_with_an_empty_blocklist() {
+    let bl = Blocklist::new();
+    let url = "https://tatari.atlassian.net/jira/software/projects/SRE/boards/85";
+    let err = gate_0(&bl, url, Utc::now(), ()).unwrap_err();
+    assert!(format!("{err:#}").contains("requires login"));
+}
+
+#[test]
+fn gate_0_rejects_the_bare_auth_walled_domain() {
+    let bl = Blocklist::new();
+    assert!(gate_0(&bl, "https://atlassian.net/", Utc::now(), ()).is_err());
+}
+
+#[test]
+fn is_auth_walled_does_not_match_lookalike_hosts() {
+    assert!(!is_auth_walled("notatlassian.net"));
+    assert!(!is_auth_walled("atlassian.net.evil.com"));
+    assert!(!is_auth_walled("www.atlassian.com"));
+}
+
+#[test]
 fn remove_clears_domain() {
     let mut bl = Blocklist::new();
     let now = Utc::now();

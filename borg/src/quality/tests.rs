@@ -114,3 +114,28 @@ fn test_clean_summary_passes_truncation_check() {
     let result = detect_truncation_artifacts(summary);
     assert!(result.is_none());
 }
+
+#[test]
+fn test_detect_login_wall_title() {
+    let result = detect_blocked_content("any summary", "Log in with Atlassian account");
+    assert!(result.is_some_and(|r| r.contains("Login wall")));
+}
+
+#[test]
+fn test_detect_bare_login_titles() {
+    assert!(detect_blocked_content("x", "Sign in").is_some());
+    assert!(detect_blocked_content("x", "Login").is_some());
+}
+
+#[test]
+fn test_login_phrase_inside_a_real_title_passes() {
+    let content = "x".repeat(600);
+    assert!(detect_blocked_content(&content, "How to sign in to AWS with SSO").is_none());
+    assert!(detect_blocked_content(&content, "Login Flows Compared").is_none());
+}
+
+#[test]
+fn test_detect_login_screen_summary() {
+    let summary = "This page is an Atlassian account login screen offering SSO options.";
+    assert!(detect_blocked_content(summary, "Some Title").is_some());
+}
