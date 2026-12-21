@@ -246,3 +246,50 @@ fn null_created_bypassing_selection_is_a_loud_backstop_error() {
     let err = cluster_threads(&[r], window_2h()).unwrap_err();
     assert!(format!("{err:#}").contains("null created timestamp"), "{err:#}");
 }
+
+/// One merged thread of five sessions, an hour apart.
+fn merged_thread() -> Vec<Thread> {
+    let records: Vec<SessionRecord> = [("a", 5), ("b", 10), ("c", 99), ("d", 20), ("e", 7)]
+        .iter()
+        .enumerate()
+        .map(|(h, (id, n))| {
+            rec(
+                id,
+                "/c",
+                Some("main"),
+                &format!("2026-07-01T0{h}:00:00+00:00"),
+                &format!("2026-07-01T0{h}:30:00+00:00"),
+                *n,
+            )
+        })
+        .collect();
+    let threads = cluster_threads(&records, window_2h()).unwrap();
+    assert_eq!(threads.len(), 1, "fixture must start merged");
+    threads
+}
+
+fn shape(threads: &[Thread]) -> Vec<(String, Vec<String>)> {
+    threads
+        .iter()
+        .map(|t| (t.primary().session_id.clone(), t.member_ids()))
+        .collect()
+}
+
+#[test]
+fn split_by_owner_gives_each_note_owner_its_own_thread() {
+    let split = split_by_owner(merged_thread(), |id| id == "b" || id == "d");
+    // `c` has the most messages but owns no note, so it must not become primary.
+    assert_eq!(
+        shape(&split),
+        [
+            ("b".to_string(), vec!["a".to_string(), "b".to_string(), "c".to_string()]),
+            ("d".to_string(), vec!["d".to_string(), "e".to_string()]),
+        ]
+    );
+}
+
+#[test]
+fn split_by_owner_leaves_an_unpublished_thread_merged() {
+    let merged = merged_thread();
+    assert_eq!(split_by_owner(merged.clone(), |_| false), merged);
+}

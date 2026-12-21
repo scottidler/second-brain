@@ -47,7 +47,7 @@ use crate::trace;
 use crate::types::{GateId, IngestMethod, RejectionRecord, StageKind};
 use vault::receipts::ReceiptKind;
 
-use cluster::{Thread, cluster_threads};
+use cluster::{Thread, cluster_threads, split_by_owner};
 use contract::{ParseRejection, SessionExport, SessionRecord};
 use reader::ExportReader;
 use select::{SelectionConfig, evaluate_selection};
@@ -234,7 +234,10 @@ pub async fn plan_harvest<R: ExportReader>(
         }
     }
 
-    let threads = cluster_threads(&selected, opts.thread_window)?;
+    let mut threads = cluster_threads(&selected, opts.thread_window)?;
+    if opts.force {
+        threads = split_by_owner(threads, |id| state.published.contains_key(id));
+    }
 
     let mut decisions: Vec<ThreadDecision> = Vec::with_capacity(threads.len());
     for thread in &threads {

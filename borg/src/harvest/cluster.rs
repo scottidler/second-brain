@@ -140,16 +140,56 @@ pub fn cluster_threads(records: &[SessionRecord], window: Duration) -> Result<Ve
         }
     }
 
-    // Deterministic global order: by primary created, then primary id.
+    sort_threads(&mut threads);
+
+    log::debug!("harvest::cluster_threads: produced {} thread(s)", threads.len());
+    Ok(threads)
+}
+
+/// Deterministic global order: by primary created, then primary id.
+fn sort_threads(threads: &mut [Thread]) {
     threads.sort_by(|a, b| {
         a.primary()
             .created
             .cmp(&b.primary().created)
             .then_with(|| a.primary().session_id.cmp(&b.primary().session_id))
     });
+}
 
-    log::debug!("harvest::cluster_threads: produced {} thread(s)", threads.len());
-    Ok(threads)
+/// Undo merges between sessions that each own a published note. A wide `--force`
+/// window clusters sessions that separate nightly runs published separately;
+/// left merged, the new note repeats content the other owners' notes still hold.
+/// Each owner anchors its own thread. An unpublished member joins the closest
+/// earlier owner, or the first owner when none precedes it.
+pub fn split_by_owner(threads: Vec<Thread>, owns_note: impl Fn(&str) -> bool) -> Vec<Thread> {
+    let before = threads.len();
+    let mut out: Vec<Thread> = Vec::with_capacity(before);
+    for thread in threads {
+        if !thread.members.iter().any(|m| owns_note(&m.session_id)) {
+            out.push(thread);
+            continue;
+        }
+        let mut members: Vec<SessionRecord> = Vec::new();
+        let mut owner_idx: Option<usize> = None;
+        for record in thread.members {
+            if owns_note(&record.session_id) {
+                if let Some(primary_idx) = owner_idx {
+                    out.push(Thread {
+                        members: std::mem::take(&mut members),
+                        primary_idx,
+                    });
+                }
+                owner_idx = Some(members.len());
+            }
+            members.push(record);
+        }
+        if let Some(primary_idx) = owner_idx {
+            out.push(Thread { members, primary_idx });
+        }
+    }
+    sort_threads(&mut out);
+    log::debug!("harvest::split_by_owner: threads {before} -> {}", out.len());
+    out
 }
 
 #[cfg(test)]

@@ -479,6 +479,32 @@ async fn run_with_dry_run_writes_nothing_and_reports_selection() {
 }
 
 #[tokio::test]
+async fn force_keeps_separately_published_sessions_apart() {
+    let ids = [
+        "871f6428-92d8-4035-a66c-87f6d1edee83",
+        "4ae69e3a-6bde-47d3-946d-c9757f810610",
+    ];
+    let mut state = WatermarkState::default();
+    for id in ids {
+        record_published(&mut state, id, "/v/n.md", 1, "h", "hv-1");
+    }
+    let export = load(GOLDEN);
+    let reader = FakeReader::new(export.clone());
+
+    let forced = plan_harvest(&reader, export.clone(), &opts(6, &[], true), &state)
+        .await
+        .unwrap();
+    let mut primaries: Vec<&str> = forced.publishable().map(|t| t.primary_id.as_str()).collect();
+    primaries.sort_unstable();
+    assert_eq!(primaries, [ids[1], ids[0]], "each published session keeps its own note");
+
+    let steady = plan_harvest(&reader, export, &opts(6, &[], false), &state)
+        .await
+        .unwrap();
+    assert_eq!(steady.threads.len(), 1, "without --force, clustering is unchanged");
+}
+
+#[tokio::test]
 async fn only_an_explicit_since_reads_archived_sessions() {
     let reader = FakeReader::new(load(GOLDEN));
     let config = crate::config::Config::default();
