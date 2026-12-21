@@ -39,6 +39,7 @@ struct FakeReader {
     parse_rejections: Vec<ParseRejection>,
     bodies: std::collections::BTreeMap<String, Vec<BodyMessage>>,
     with_body_calls: Mutex<Vec<String>>,
+    include_archived_calls: Mutex<Vec<bool>>,
 }
 
 impl FakeReader {
@@ -48,6 +49,7 @@ impl FakeReader {
             parse_rejections: Vec::new(),
             bodies: std::collections::BTreeMap::new(),
             with_body_calls: Mutex::new(Vec::new()),
+            include_archived_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -72,7 +74,9 @@ impl reader::ExportReader for FakeReader {
         _cursor: Option<i64>,
         _since: Option<&str>,
         _limit: Option<usize>,
+        include_archived: bool,
     ) -> eyre::Result<ParsedExport> {
+        self.include_archived_calls.lock().unwrap().push(include_archived);
         Ok(ParsedExport {
             export: self.bulk.clone(),
             rejections: self.parse_rejections.clone(),
@@ -472,6 +476,35 @@ async fn run_with_dry_run_writes_nothing_and_reports_selection() {
     // all NewNote, so the deep-check body-fetch path never runs at plan time).
     assert!(!state_path.exists(), "dry-run must not write the state file");
     assert_eq!(reader.body_fetch_count(), 0, "dry-run fetches no bodies");
+}
+
+#[tokio::test]
+async fn only_an_explicit_since_reads_archived_sessions() {
+    let reader = FakeReader::new(load(GOLDEN));
+    let config = crate::config::Config::default();
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("harvest-state.json");
+    let since = Some("2026-07-23".to_string());
+
+    run_with(&reader, &config, &state_path, since, None, false, false, true)
+        .await
+        .unwrap();
+    // First run: no cursor yet, falls back to harvest.initial-since.
+    run_with(&reader, &config, &state_path, None, None, false, false, true)
+        .await
+        .unwrap();
+    // Steady state: resumes from the stored cursor.
+    WatermarkState {
+        cursor: Some(42),
+        ..Default::default()
+    }
+    .save(&state_path)
+    .unwrap();
+    run_with(&reader, &config, &state_path, None, None, false, false, true)
+        .await
+        .unwrap();
+
+    assert_eq!(*reader.include_archived_calls.lock().unwrap(), [true, false, false]);
 }
 
 #[tokio::test]

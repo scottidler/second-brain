@@ -545,7 +545,13 @@ pub async fn run_with<R: ExportReader>(
         (None, Some(config.harvest.initial_since.clone()))
     };
     log::debug!("harvest::run: fetching bulk export cursor={cursor:?} since={since_arg:?} limit={limit:?}");
-    let parsed = reader.export_bulk(cursor, since_arg.as_deref(), limit).await?;
+    // Only a deliberate `--since` backfill reads archived sessions. clyde bumps a
+    // session's revision when it archives it, so on a cursor run an old thread's
+    // secondary member could come back alone and publish as a duplicate note.
+    let include_archived = since.is_some();
+    let parsed = reader
+        .export_bulk(cursor, since_arg.as_deref(), limit, include_archived)
+        .await?;
     let parse_rejections = parsed.rejections;
 
     let opts = HarvestOpts::from_config(&config.harvest, force, fork)?;

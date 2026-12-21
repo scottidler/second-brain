@@ -219,7 +219,8 @@ pub enum Command {
 #[derive(Args)]
 pub struct HarvestCliArgs {
     /// Scan window override: a relative span (7d, 24h) or a date. Deliberate
-    /// backfill - takes precedence over the stored cursor. Omit for steady
+    /// backfill - takes precedence over the stored cursor, and also reads
+    /// sessions clyde has archived, which a cursor run skips. Omit for steady
     /// state (resume from the watermark cursor; first-ever run falls back to
     /// harvest.initial-since).
     #[arg(long)]

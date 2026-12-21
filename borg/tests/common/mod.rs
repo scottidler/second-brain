@@ -97,6 +97,7 @@ impl ExportReader for FakeReader {
         _cursor: Option<i64>,
         _since: Option<&str>,
         _limit: Option<usize>,
+        _include_archived: bool,
     ) -> eyre::Result<ParsedExport> {
         Ok(ParsedExport {
             export: self.bulk.clone(),

@@ -34,8 +34,15 @@ pub trait ExportReader {
     /// `limit` caps rows per page (clyde guarantees consecutive pages
     /// concatenate with no gap/overlap), so `--limit` is lossless: the cursor
     /// advances only over the returned rows and the next run continues.
-    async fn export_bulk(&self, cursor: Option<i64>, since: Option<&str>, limit: Option<usize>)
-    -> Result<ParsedExport>;
+    /// `include_archived` adds sessions whose transcript Claude Code already
+    /// reaped; their bodies come from clyde's staged copies.
+    async fn export_bulk(
+        &self,
+        cursor: Option<i64>,
+        since: Option<&str>,
+        limit: Option<usize>,
+        include_archived: bool,
+    ) -> Result<ParsedExport>;
 
     /// One session's full record WITH its parsed transcript body. The identity
     /// anchor for re-appearance: harvest hashes the returned body.
@@ -74,6 +81,36 @@ impl ClydeExportReader {
     pub fn with_dormant_after(mut self, span: impl Into<String>) -> Self {
         self.dormant_after = Some(span.into());
         self
+    }
+
+    fn bulk_args(
+        &self,
+        cursor: Option<i64>,
+        since: Option<&str>,
+        limit: Option<usize>,
+        include_archived: bool,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(c) = cursor {
+            args.push("--cursor".to_string());
+            args.push(c.to_string());
+        }
+        if let Some(s) = since {
+            args.push("--since".to_string());
+            args.push(s.to_string());
+        }
+        if let Some(n) = limit {
+            args.push("--limit".to_string());
+            args.push(n.to_string());
+        }
+        if let Some(span) = &self.dormant_after {
+            args.push("--dormant-after".to_string());
+            args.push(span.clone());
+        }
+        if include_archived {
+            args.push("--include-archived".to_string());
+        }
+        args
     }
 
     /// Run `clyde session export <args>` and return its stdout bytes. Loud on
@@ -129,30 +166,13 @@ impl ExportReader for ClydeExportReader {
         cursor: Option<i64>,
         since: Option<&str>,
         limit: Option<usize>,
+        include_archived: bool,
     ) -> Result<ParsedExport> {
         log::debug!(
-            "harvest::ClydeExportReader::export_bulk: cursor={:?} since={:?} limit={:?}",
-            cursor,
-            since,
-            limit
+            "harvest::ClydeExportReader::export_bulk: cursor={cursor:?} since={since:?} limit={limit:?} \
+             include_archived={include_archived}"
         );
-        let mut args = Vec::new();
-        if let Some(c) = cursor {
-            args.push("--cursor".to_string());
-            args.push(c.to_string());
-        }
-        if let Some(s) = since {
-            args.push("--since".to_string());
-            args.push(s.to_string());
-        }
-        if let Some(n) = limit {
-            args.push("--limit".to_string());
-            args.push(n.to_string());
-        }
-        if let Some(span) = &self.dormant_after {
-            args.push("--dormant-after".to_string());
-            args.push(span.clone());
-        }
+        let args = self.bulk_args(cursor, since, limit, include_archived);
         let bytes = self.run(&args).await?;
         parse_export(&bytes)
     }
@@ -191,3 +211,6 @@ impl ExportReader for ClydeExportReader {
 pub fn reader_for(binary: &Path) -> ClydeExportReader {
     ClydeExportReader::new(binary)
 }
+
+#[cfg(test)]
+mod tests;
