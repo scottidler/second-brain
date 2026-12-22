@@ -479,16 +479,17 @@ async fn run_with_dry_run_writes_nothing_and_reports_selection() {
 }
 
 #[tokio::test]
-async fn force_keeps_separately_published_sessions_apart() {
+async fn separately_published_sessions_stay_apart() {
     let ids = [
         "871f6428-92d8-4035-a66c-87f6d1edee83",
         "4ae69e3a-6bde-47d3-946d-c9757f810610",
     ];
+    let export = load(GOLDEN);
     let mut state = WatermarkState::default();
     for id in ids {
-        record_published(&mut state, id, "/v/n.md", 1, "h", "hv-1");
+        let n_msgs = export.sessions.iter().find(|s| s.session_id == id).unwrap().n_msgs;
+        record_published(&mut state, id, "/v/n.md", n_msgs, "h", "hv-1");
     }
-    let export = load(GOLDEN);
     let reader = FakeReader::new(export.clone());
 
     let forced = plan_harvest(&reader, export.clone(), &opts(6, &[], true), &state)
@@ -501,7 +502,8 @@ async fn force_keeps_separately_published_sessions_apart() {
     let steady = plan_harvest(&reader, export, &opts(6, &[], false), &state)
         .await
         .unwrap();
-    assert_eq!(steady.threads.len(), 1, "without --force, clustering is unchanged");
+    assert_eq!(steady.threads.len(), 2, "a re-offered row does not merge two owners");
+    assert_eq!(steady.publishable().count(), 0, "unchanged sessions publish nothing");
 }
 
 #[tokio::test]

@@ -234,10 +234,9 @@ pub async fn plan_harvest<R: ExportReader>(
         }
     }
 
-    let mut threads = cluster_threads(&selected, opts.thread_window)?;
-    if opts.force {
-        threads = split_by_owner(threads, |id| state.published.contains_key(id));
-    }
+    let threads = split_by_owner(cluster_threads(&selected, opts.thread_window)?, |id| {
+        state.published.contains_key(id)
+    });
 
     let mut decisions: Vec<ThreadDecision> = Vec::with_capacity(threads.len());
     for thread in &threads {
