@@ -636,9 +636,12 @@ pub(crate) async fn process_session_inner(
     // plain replace/replay falls back to whatever the note being replaced
     // already carried, so the key (and the body wikilink re-derived from it
     // below) survives a replay untouched. `None` for a brand-new,
-    // never-published note.
+    // never-published note, and whenever `retire_prior` is set: `follows:`
+    // only ever names an older note of this same session, and
+    // `retire_other_notes` removes every one of those below.
     let mut follows_stem: Option<String> = follows_prior
         .as_ref()
+        .filter(|_| !retire_prior)
         .and_then(|prior| resolve_follows_stem(&vault_root, trace_id, &source_url, prior));
     if let Some(resolved) = &prior_note {
         let prior = read_prior_frontmatter(resolved)?;
@@ -650,7 +653,7 @@ pub(crate) async fn process_session_inner(
             status = None;
             frontmatter_additions.insert(STATUS_KEY.to_string(), prior_status);
         }
-        if follows_stem.is_none() {
+        if follows_stem.is_none() && !retire_prior {
             follows_stem = prior.follows;
         }
         if let Some(prior_tags) = prior.tags {
