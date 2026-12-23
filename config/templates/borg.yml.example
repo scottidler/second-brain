@@ -300,6 +300,10 @@ harvest:
   # Hard cap on tokens fed to the distiller per thread (head+tail windowing
   # for very long threads), independent of the selection thresholds above.
   token-cap: 12000
+  # Threads fetched and distilled at once: an integer, nproc, or nproc/N,
+  # capped by pipeline.max-concurrent-traces. Almost all of a harvest is spent
+  # waiting on the model, so lower this if the API rate-limits.
+  concurrency: nproc/4
   # Model override for the harvest distillation pass. Empty string (the
   # default) inherits llm.model above.
   model: ""

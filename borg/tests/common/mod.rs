@@ -193,6 +193,7 @@ pub async fn publish_one_thread(vault_root: &std::path::Path, staging_root: &std
         thread_window: chrono::Duration::hours(2),
         force: false,
         fork: false,
+        republished: Default::default(),
     };
     let plan = plan_harvest(&reader, export, &opts, &WatermarkState::default())
         .await

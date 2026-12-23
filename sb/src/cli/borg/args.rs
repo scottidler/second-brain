@@ -256,6 +256,11 @@ pub struct HarvestCliArgs {
     /// instead of replacing them
     #[arg(long, requires = "force")]
     pub fork: bool,
+    /// With --force: continue an interrupted run that started at this time (a
+    /// relative span such as 2h, an ISO-8601 datetime with an offset, or a
+    /// date). Sessions republished since then are not republished again
+    #[arg(long, requires = "force", value_name = "TIME")]
+    pub resume_from: Option<String>,
     /// Install the nightly systemd user timer (writes sb-harvest.{service,timer}
     /// to ~/.config/systemd/user/) and exit. OnCalendar comes from
     /// harvest.schedule; every other knob stays in borg.yml.

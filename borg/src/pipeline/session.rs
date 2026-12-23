@@ -22,6 +22,11 @@ use vault::schema::TAGS_KEY;
 /// UUIDs; the first 8 hex chars are ample to separate two same-slug sessions.
 const SESSION_SLUG_SUFFIX_LEN: usize = 8;
 
+/// Held from choosing a session note's filename until the note is written and
+/// its older copies retired: concurrent harvest threads that pick the same slug
+/// would otherwise both see the name free, and one would overwrite the other.
+static NOTE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Resolve a harvest session note's filename stem (harvest-content-slug-naming).
 /// The distiller's content-derived slug names the note's real
 /// subject; the generic clyde title is only the fallback when the distiller
@@ -584,6 +589,7 @@ pub(crate) async fn process_session_inner(
         );
     }
 
+    let _write_guard = NOTE_WRITE_LOCK.lock().await;
     // A resolved prior note short-circuits the slug-derived naming entirely
     // (design doc: Architecture - "if this trace already has a landed note,
     // write to that note's current path"). `harvest_publish_path` keeps its

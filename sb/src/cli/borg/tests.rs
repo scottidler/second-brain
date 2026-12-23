@@ -543,3 +543,10 @@ fn batch_lines_render_sealed_seal_failed_and_nothing_queued() {
         "batch b1: no URL item was queued; nothing to seal"
     );
 }
+
+#[test]
+fn harvest_resume_from_only_applies_to_a_forced_run() {
+    let forced = HarvestHarness::try_parse_from(["sb", "--force", "--resume-from", "2h"]).unwrap();
+    assert_eq!(forced.harvest.resume_from.as_deref(), Some("2h"));
+    assert!(HarvestHarness::try_parse_from(["sb", "--resume-from", "2h"]).is_err());
+}

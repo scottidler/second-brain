@@ -515,12 +515,18 @@ impl ThreadCount {
     /// Resolve the symbolic value against the host's available parallelism.
     /// Always returns at least `MIN_FFMPEG_THREADS`.
     pub fn resolve(self) -> usize {
+        self.resolve_at_least(MIN_FFMPEG_THREADS)
+    }
+
+    /// [`Self::resolve`] with the caller's own floor, for counts that are not
+    /// ffmpeg threads.
+    pub fn resolve_at_least(self, min: usize) -> usize {
         let nproc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let raw = match self.0 {
             Spec::Absolute(n) => n,
             Spec::NprocOver { denom } => nproc.saturating_div(denom.max(1)),
         };
-        raw.max(MIN_FFMPEG_THREADS)
+        raw.max(min)
     }
 
     /// Symbolic form (inverse of the parser) for logs and config dumps.

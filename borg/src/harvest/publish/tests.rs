@@ -90,6 +90,7 @@ fn opts() -> HarvestOpts {
         thread_window: chrono::Duration::hours(2),
         force: false,
         fork: false,
+        republished: Default::default(),
     }
 }
 
@@ -333,7 +334,8 @@ async fn per_thread_save_is_durable_and_the_cursor_stays_unadvanced_until_end_of
     let mut state = state;
     // Publish ONLY the first thread - simulating the process stopping right
     // here, before the second thread or the end-of-run bookkeeping ever run.
-    let outcome1 = publish_thread(&reader, &config, &plan.threads[0], false, &mut state, &state_path).await;
+    let (outcome1, landed1) = publish_thread(&reader, &config, &plan.threads[0], false).await;
+    save_landed(&mut state, &state_path, &landed1.expect("first thread landed"));
     assert!(
         matches!(outcome1.result.status, crate::types::IngestStatus::Completed),
         "{:?}",
@@ -353,7 +355,8 @@ async fn per_thread_save_is_durable_and_the_cursor_stays_unadvanced_until_end_of
     // Publish the second thread too - the cursor is STILL unadvanced, proving
     // the cursor bump really does live only in the end-of-run step, not
     // anywhere in this per-thread loop.
-    let outcome2 = publish_thread(&reader, &config, &plan.threads[1], false, &mut state, &state_path).await;
+    let (outcome2, landed2) = publish_thread(&reader, &config, &plan.threads[1], false).await;
+    save_landed(&mut state, &state_path, &landed2.expect("second thread landed"));
     assert!(
         matches!(outcome2.result.status, crate::types::IngestStatus::Completed),
         "{:?}",
@@ -376,5 +379,151 @@ async fn per_thread_save_is_durable_and_the_cursor_stays_unadvanced_until_end_of
     match prior_xdg {
         Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
         None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+    }
+}
+
+/// Counts body fetches in flight. With `gate` set, a fetch waits until that
+/// many are in flight together.
+struct CountingReader {
+    inner: FakeReader,
+    gate: Option<tokio::sync::Barrier>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingReader {
+    fn new(export: &SessionExport, gate: Option<usize>) -> Self {
+        Self {
+            inner: FakeReader {
+                bulk: export.clone(),
+                bodies: Default::default(),
+            },
+            gate: gate.map(tokio::sync::Barrier::new),
+            in_flight: Default::default(),
+            peak: Default::default(),
+        }
+    }
+}
+
+impl ExportReader for CountingReader {
+    async fn export_bulk(
+        &self,
+        cursor: Option<i64>,
+        since: Option<&str>,
+        limit: Option<usize>,
+        include_archived: bool,
+    ) -> eyre::Result<ParsedExport> {
+        self.inner.export_bulk(cursor, since, limit, include_archived).await
+    }
+
+    async fn export_with_body(&self, id: &str) -> eyre::Result<SessionRecord> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        match &self.gate {
+            Some(gate) => {
+                gate.wait().await;
+            }
+            None => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+        self.in_flight.fetch_sub(1, SeqCst);
+        self.inner.export_with_body(id).await
+    }
+}
+
+/// `count` same-titled sessions, far enough apart to be separate threads.
+fn same_titled_export(count: usize) -> SessionExport {
+    let sessions = (0..count)
+        .map(|i| {
+            let day = i + 1;
+            let mut record = session_record(
+                &format!("{i:08}-1111-1111-1111-111111111111"),
+                &format!("2026-07-{day:02}T04:00:00+00:00"),
+                &format!("2026-07-{day:02}T04:10:00+00:00"),
+                20,
+            );
+            record.title = Some("the same title".to_string());
+            record
+        })
+        .collect();
+    SessionExport {
+        schema_version: 1,
+        generated_at: None,
+        host: None,
+        cursor: 99,
+        sessions,
+    }
+}
+
+#[tokio::test]
+async fn concurrent_threads_keep_every_note_and_every_watermark_entry() {
+    let data_home = TempDir::new().unwrap();
+    crate::harvest::with_xdg_data_home(data_home.path(), || async {
+        crate::pipeline::permits::GENERAL_PERMITS.init(4);
+        crate::pipeline::permits::HEAVY_PERMITS.init(2);
+        let vault_dir = TempDir::new().unwrap();
+        let staging_dir = TempDir::new().unwrap();
+        let mut config = test_config(vault_dir.path(), staging_dir.path());
+        config.harvest.concurrency = crate::config::ThreadCount::absolute(3);
+        let export = same_titled_export(3);
+        // Every fetch waits for the other two, so a serial loop never finishes.
+        let reader = CountingReader::new(&export, Some(3));
+        let plan = plan_harvest(&reader, export, &opts(), &WatermarkState::default())
+            .await
+            .unwrap();
+        let state_path = data_home.path().join("harvest-state.json");
+
+        let (_, outcomes) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            publish_plan(&reader, &config, &plan, WatermarkState::default(), &state_path),
+        )
+        .await
+        .expect("three threads must be in flight together");
+
+        let planned: Vec<&str> = plan.threads.iter().map(|t| t.primary_id.as_str()).collect();
+        let reported: Vec<&str> = outcomes.iter().map(|o| o.primary_id.as_str()).collect();
+        assert_eq!(reported, planned, "outcomes come back in plan order");
+
+        let on_disk = WatermarkState::load(&state_path).unwrap();
+        let mut paths = std::collections::BTreeSet::new();
+        for thread in &plan.threads {
+            let entry = on_disk.published.get(&thread.primary_id).expect("entry saved");
+            let note = std::fs::read_to_string(&entry.note_path).unwrap();
+            assert!(note.contains(&thread.primary_id), "{} was overwritten", entry.note_path);
+            paths.insert(entry.note_path.clone());
+        }
+        assert_eq!(paths.len(), 3, "the same title still gets three files");
+        assert_eq!(on_disk.cursor, None, "the cursor advances only at end of run");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn threads_in_flight_match_the_setting_and_the_pipeline_cap() {
+    // (harvest.concurrency, pipeline.max-concurrent-traces, expected peak)
+    for (concurrency, pipeline_cap, expected) in [(1, 4, 1), (2, 4, 2), (4, 3, 3)] {
+        let data_home = TempDir::new().unwrap();
+        crate::harvest::with_xdg_data_home(data_home.path(), || async {
+            crate::pipeline::permits::GENERAL_PERMITS.init(4);
+            crate::pipeline::permits::HEAVY_PERMITS.init(2);
+            let vault_dir = TempDir::new().unwrap();
+            let staging_dir = TempDir::new().unwrap();
+            let mut config = test_config(vault_dir.path(), staging_dir.path());
+            config.harvest.concurrency = crate::config::ThreadCount::absolute(concurrency);
+            config.pipeline.max_concurrent_traces = pipeline_cap;
+            let export = same_titled_export(5);
+            let reader = CountingReader::new(&export, None);
+            let plan = plan_harvest(&reader, export, &opts(), &WatermarkState::default())
+                .await
+                .unwrap();
+            let state_path = data_home.path().join("harvest-state.json");
+
+            let (state, _) = publish_plan(&reader, &config, &plan, WatermarkState::default(), &state_path).await;
+
+            assert_eq!(state.published.len(), 5);
+            let peak = reader.peak.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(peak, expected, "concurrency={concurrency} cap={pipeline_cap}");
+        })
+        .await;
     }
 }

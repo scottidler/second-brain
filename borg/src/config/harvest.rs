@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use vault::systemd::EnvBootstrap;
 
+use super::ThreadCount;
+
 /// Absolute, tilde-expanded default location for the clyde binary. The
 /// harvest systemd timer runs with a stripped PATH, so a bare
 /// `"clyde"` would not resolve there - only an absolute path survives that
@@ -48,6 +50,10 @@ const DEFAULT_MIN_MSGS: usize = 6;
 /// Head+tail windowing cap in tokens fed to the distiller per thread (design
 /// doc: Distillation > Input), independent of the selection thresholds above.
 const DEFAULT_TOKEN_CAP: usize = 12_000;
+
+/// Threads harvested at once, as a fraction of `nproc`. A thread spends nearly all its time waiting on
+/// the model, so more threads than this mostly costs API load, not CPU.
+const DEFAULT_CONCURRENCY_DENOM: usize = 4;
 
 /// Nightly harvest, off-peak (design doc: not real-time, nightly reflection).
 const DEFAULT_SCHEDULE: &str = "*-*-* 03:00:00";
@@ -131,6 +137,10 @@ pub struct HarvestConfig {
     /// Hard cap on tokens fed to the distiller per thread (head+tail
     /// windowing for very long threads).
     pub token_cap: usize,
+    /// Threads fetched and distilled at once: an integer, `nproc`, or `nproc/N`,
+    /// capped by `pipeline.max-concurrent-traces`. Notes are still written one
+    /// at a time. One long session can send several chunks to the model at once.
+    pub concurrency: ThreadCount,
     /// Model override for the harvest distillation pass. Empty string (the
     /// default) inherits `llm.model`, mirroring `vision.model` and
     /// `youtube.slides.content_filter.model`.
@@ -165,9 +175,13 @@ impl Default for HarvestConfig {
             exclude_patterns: Vec::new(),
             thread_window: DEFAULT_THREAD_WINDOW.to_string(),
             token_cap: DEFAULT_TOKEN_CAP,
+            concurrency: ThreadCount::nproc_over(DEFAULT_CONCURRENCY_DENOM),
             model: String::new(),
             schedule: DEFAULT_SCHEDULE.to_string(),
             env_bootstrap: None,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

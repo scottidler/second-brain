@@ -529,12 +529,15 @@ impl BorgCli {
                     let dry_run = config.harvest.mode.resolve_dry_run(args.dry_run, args.live);
                     let report = borg::harvest::run(
                         &config,
-                        args.since,
-                        args.limit,
-                        args.force,
-                        args.fork,
-                        dry_run,
-                        args.dormant_after,
+                        borg::harvest::RunArgs {
+                            since: args.since,
+                            limit: args.limit,
+                            force: args.force,
+                            fork: args.fork,
+                            resume_from: args.resume_from,
+                            dry_run,
+                            dormant_after: args.dormant_after,
+                        },
                     )
                     .await?;
                     print_harvest_report(&report);

@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use eyre::{Context, Result};
+use futures::stream::{self, StreamExt};
 
 use crate::config::Config;
 use crate::intake;
@@ -34,15 +35,25 @@ pub struct PublishOutcome {
     pub result: IngestResult,
 }
 
+/// A note that landed, and what the watermark must record about it.
+struct Landed {
+    primary_id: String,
+    trace_id: String,
+    note_path: String,
+    total_msgs: i64,
+    body_hash: String,
+}
+
 /// Drive every publishable thread in `plan` through fetch -> pipeline dispatch
 /// -> watermark update, returning the updated state alongside a per-thread
-/// outcome. A single thread's failure does not abort the run - the loop
-/// continues so one bad session fetch does not silently drop the rest of the
-/// night's harvest (mirrors `write_rejections`'s per-item best-effort policy).
-/// `state_path` is where each thread's landed `published` snapshot is durably
-/// saved IMMEDIATELY, one thread at a time (trace-keyed-replace
-/// design) - the cursor advance stays out of this loop entirely and happens
-/// once, at end-of-run, in [`super::apply_plan_to_state`].
+/// outcome in plan order. Up to `harvest.concurrency` threads run at once. One
+/// thread's failure does not abort the run (mirrors `write_rejections`'s
+/// per-item best-effort policy).
+///
+/// Only this loop touches `state`, so concurrent threads cannot lose each
+/// other's entries. Each landed thread is saved to `state_path` as soon as it
+/// finishes; the cursor advances once, at end of run, in
+/// [`super::apply_plan_to_state`].
 pub async fn publish_plan<R: ExportReader>(
     reader: &R,
     config: &Config,
@@ -51,17 +62,61 @@ pub async fn publish_plan<R: ExportReader>(
     state_path: &Path,
 ) -> (WatermarkState, Vec<PublishOutcome>) {
     let publishable: Vec<&ThreadDecision> = plan.publishable().collect();
-    log::debug!("harvest::publish::publish_plan: publishable={}", publishable.len());
+    let concurrency = config
+        .harvest
+        .concurrency
+        .resolve_at_least(1)
+        .min(config.pipeline.max_concurrent_traces);
+    log::info!(
+        "harvest::publish::publish_plan: publishable={} concurrency={concurrency}",
+        publishable.len()
+    );
     let mut outcomes = Vec::with_capacity(publishable.len());
-    for thread in publishable {
-        outcomes.push(publish_thread(reader, config, thread, plan.retire_prior, &mut state, state_path).await);
+    let mut finished = stream::iter(publishable.into_iter().enumerate())
+        .map(|(position, thread)| async move {
+            (
+                position,
+                publish_thread(reader, config, thread, plan.retire_prior).await,
+            )
+        })
+        .buffer_unordered(concurrency);
+    while let Some((position, (outcome, landed))) = finished.next().await {
+        if let Some(landed) = landed {
+            save_landed(&mut state, state_path, &landed);
+        }
+        outcomes.push((position, outcome));
     }
+    outcomes.sort_by_key(|(position, _)| *position);
+    let outcomes: Vec<PublishOutcome> = outcomes.into_iter().map(|(_, outcome)| outcome).collect();
     log::debug!(
         "harvest::publish::publish_plan: done outcomes={} published={}",
         outcomes.len(),
         state.published.len()
     );
     (state, outcomes)
+}
+
+/// Record a landed note in the watermark and save it now, so a crash later in
+/// the run does not lose it. The cursor has not advanced yet, so a crash never
+/// steps it past an unpublished thread. Best-effort: the note already landed,
+/// so a save error is logged, not turned into a failed outcome.
+fn save_landed(state: &mut WatermarkState, state_path: &Path, landed: &Landed) {
+    super::record_published(
+        state,
+        &landed.primary_id,
+        &landed.note_path,
+        landed.total_msgs,
+        &landed.body_hash,
+        &landed.trace_id,
+    );
+    if let Err(e) = state.save(state_path) {
+        log::error!(
+            "harvest::publish::save_landed: durable watermark save failed after publishing primary={} trace={}: \
+             {e:#} - a crash before the next successful save could re-detect this thread as unpublished",
+            landed.primary_id,
+            landed.trace_id
+        );
+    }
 }
 
 /// Publish one thread, converting any error into a `Failed` outcome (and a
@@ -72,21 +127,22 @@ async fn publish_thread<R: ExportReader>(
     config: &Config,
     thread: &ThreadDecision,
     retire_prior: bool,
-    state: &mut WatermarkState,
-    state_path: &Path,
-) -> PublishOutcome {
+) -> (PublishOutcome, Option<Landed>) {
     log::debug!(
         "harvest::publish::publish_thread: primary={} trace={} members={}",
         thread.primary_id,
         thread.trace_id,
         thread.member_ids.len()
     );
-    match publish_thread_inner(reader, config, thread, retire_prior, state, state_path).await {
-        Ok(result) => PublishOutcome {
-            primary_id: thread.primary_id.clone(),
-            trace_id: thread.trace_id.clone(),
-            result,
-        },
+    match publish_thread_inner(reader, config, thread, retire_prior).await {
+        Ok((result, landed)) => (
+            PublishOutcome {
+                primary_id: thread.primary_id.clone(),
+                trace_id: thread.trace_id.clone(),
+                result,
+            },
+            landed,
+        ),
         Err(e) => {
             let reason = format!("{e:#}");
             log::error!(
@@ -103,7 +159,7 @@ async fn publish_thread<R: ExportReader>(
                 FailureStage::FetchFailed,
                 &reason,
             );
-            PublishOutcome {
+            let outcome = PublishOutcome {
                 primary_id: thread.primary_id.clone(),
                 trace_id: thread.trace_id.clone(),
                 result: IngestResult {
@@ -113,7 +169,8 @@ async fn publish_thread<R: ExportReader>(
                     failure_stage: Some(FailureStage::FetchFailed),
                     ..Default::default()
                 },
-            }
+            };
+            (outcome, None)
         }
     }
 }
@@ -123,9 +180,7 @@ async fn publish_thread_inner<R: ExportReader>(
     config: &Config,
     thread: &ThreadDecision,
     retire_prior: bool,
-    state: &mut WatermarkState,
-    state_path: &Path,
-) -> Result<IngestResult> {
+) -> Result<(IngestResult, Option<Landed>)> {
     // Fetch every member's parsed body. Planning only fetches a body for the
     // deep re-appearance check (a `NewNote`/cheap-filter `Skip` decision has
     // none yet, and a `FollowUp`'s fetch result wasn't propagated onto
@@ -215,42 +270,20 @@ async fn publish_thread_inner<R: ExportReader>(
     )
     .await;
 
+    let mut landed = None;
     // Only a landed note advances the watermark; a `Failed` result already
     // has its terminal `failed` receipts row from `process_content`'s
     // chokepoint, and must NOT be recorded as published.
     if let IngestStatus::Completed = result.status
         && let Some(note_path) = result.note_path.as_deref()
     {
-        super::record_published(
-            state,
-            &thread.primary_id,
-            note_path,
-            thread.total_msgs,
-            &body_hash,
-            &thread.trace_id,
-        );
-
-        // Durably persist the watermark's `published` map RIGHT NOW, one
-        // thread at a time - not once at the end of the run. `state.cursor`
-        // has not advanced yet (that happens exactly once, at end-of-run, in
-        // `apply_plan_to_state`), so this save persists `published` only, by
-        // construction rather than by special-casing the serialized shape.
-        // A crash between this save and the next thread's therefore never
-        // steps the cursor past this thread, and this thread's snapshot is
-        // never lost. Best-effort on failure (mirrors the staging-write
-        // policy just below): the note already landed, so a save error here
-        // must not flip an already-`Completed` outcome to `Failed` - it is
-        // logged loudly instead, since a repeat run would otherwise re-detect
-        // this trace as unpublished.
-        if let Err(e) = state.save(state_path) {
-            log::error!(
-                "harvest::publish::publish_thread_inner: durable watermark save failed after \
-                 publishing primary={} trace={}: {e:#} - a crash before the next successful save \
-                 could re-detect this thread as unpublished",
-                thread.primary_id,
-                thread.trace_id
-            );
-        }
+        landed = Some(Landed {
+            primary_id: thread.primary_id.clone(),
+            trace_id: thread.trace_id.clone(),
+            note_path: note_path.to_string(),
+            total_msgs: thread.total_msgs,
+            body_hash,
+        });
 
         // Stage the thread's member records so `replay --from-stage 2` can
         // re-derive the note from the staged transcript without re-fetching
@@ -282,7 +315,7 @@ async fn publish_thread_inner<R: ExportReader>(
             ),
         }
     }
-    Ok(result)
+    Ok((result, landed))
 }
 
 #[cfg(test)]

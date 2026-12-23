@@ -34,7 +34,7 @@ pub mod select;
 pub mod timer;
 pub mod watermark;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use eyre::{Context, Result, bail};
@@ -64,6 +64,10 @@ pub struct HarvestOpts {
     pub force: bool,
     /// With `force`: keep the older notes beside the fresh one.
     pub fork: bool,
+    /// Primary session ids an interrupted `force` run already republished
+    /// (`--resume-from`). `force` does not apply to them, so they follow the
+    /// ordinary watermark rules.
+    pub republished: HashSet<String>,
 }
 
 impl HarvestOpts {
@@ -87,6 +91,7 @@ impl HarvestOpts {
             thread_window,
             force,
             fork,
+            republished: HashSet::new(),
         })
     }
 }
@@ -240,8 +245,9 @@ pub async fn plan_harvest<R: ExportReader>(
 
     let mut decisions: Vec<ThreadDecision> = Vec::with_capacity(threads.len());
     for thread in &threads {
-        let decision = decide_thread(reader, thread, state, opts.force).await?;
         let primary = thread.primary();
+        let force = opts.force && !opts.republished.contains(&primary.session_id);
+        let decision = decide_thread(reader, thread, state, force).await?;
         let trace_id = trace_by_id
             .get(&primary.session_id)
             .cloned()
@@ -293,6 +299,28 @@ async fn decide_thread<R: ExportReader>(
         None
     };
     Ok(classify_reappearance(prior, total_msgs, fresh_hash.as_deref(), force))
+}
+
+/// Primary ids whose current note was published at or after `cutoff` (a
+/// receipts timestamp): what an interrupted `--force` run already finished.
+fn republished_since(conn: &Connection, state: &WatermarkState, cutoff: &str) -> Result<HashSet<String>> {
+    let mut done = HashSet::new();
+    for (primary_id, entry) in &state.published {
+        let Some(trace_id) = entry.trace.as_deref() else {
+            continue;
+        };
+        let landed = receipts::get(conn, trace_id)?.is_some_and(|row| {
+            row.status == "succeeded" && row.terminal_at.as_deref().is_some_and(|terminal| terminal >= cutoff)
+        });
+        if landed {
+            done.insert(primary_id.clone());
+        }
+    }
+    log::info!(
+        "harvest::republished_since: {} session(s) already republished since {cutoff}",
+        done.len()
+    );
+    Ok(done)
 }
 
 /// Fetch every member's body via the reader, render the canonical thread body,
@@ -484,6 +512,20 @@ pub struct HarvestReport {
     pub outcomes: Vec<publish::PublishOutcome>,
 }
 
+/// One invocation's overrides, as the CLI collects them.
+#[derive(Debug, Clone, Default)]
+pub struct RunArgs {
+    pub since: Option<String>,
+    pub limit: Option<usize>,
+    pub force: bool,
+    pub fork: bool,
+    /// Continue an interrupted `force` run that started at this time: sessions
+    /// republished since then are not republished again.
+    pub resume_from: Option<String>,
+    pub dry_run: bool,
+    pub dormant_after: Option<String>,
+}
+
 /// The one core harvest run, shared by `sb borg harvest` and the nightly timer
 /// ("on-demand and scheduled share one core", design doc Architecture).
 /// Acquires the exclusive state lock (loud [`watermark::HarvestLockHeld`] on
@@ -497,21 +539,16 @@ pub struct HarvestReport {
 /// `harvest.initial-since`. `limit` caps the clyde export page - lossless
 /// because clyde's paging is gap-free, so the cursor advances only over the
 /// returned rows.
-pub async fn run(
-    config: &crate::config::Config,
-    since: Option<String>,
-    limit: Option<usize>,
-    force: bool,
-    fork: bool,
-    dry_run: bool,
-    dormant_after: Option<String>,
-) -> Result<HarvestReport> {
+pub async fn run(config: &crate::config::Config, args: RunArgs) -> Result<HarvestReport> {
     let state_path = vault::paths::borg_harvest_state();
     // Dormancy precedence: CLI flag / env override > harvest.dormant-after
     // config (whose default matches clyde's own 7d).
-    let dormant_after = dormant_after.unwrap_or_else(|| config.harvest.dormant_after.clone());
+    let dormant_after = args
+        .dormant_after
+        .clone()
+        .unwrap_or_else(|| config.harvest.dormant_after.clone());
     let reader = reader::ClydeExportReader::new(config.harvest.clyde_binary.clone()).with_dormant_after(dormant_after);
-    run_with(&reader, config, &state_path, since, limit, force, fork, dry_run).await
+    run_with(&reader, config, &state_path, args).await
 }
 
 /// The injectable core behind [`run`] (generic over the reader + explicit
@@ -522,18 +559,22 @@ pub async fn run_with<R: ExportReader>(
     reader: &R,
     config: &crate::config::Config,
     state_path: &std::path::Path,
-    since: Option<String>,
-    limit: Option<usize>,
-    force: bool,
-    fork: bool,
-    dry_run: bool,
+    args: RunArgs,
 ) -> Result<HarvestReport> {
-    log::debug!(
-        "harvest::run_with: state_path={} since={:?} limit={:?} force={force} dry_run={dry_run}",
-        state_path.display(),
+    log::debug!("harvest::run_with: state_path={} args={args:?}", state_path.display());
+    let RunArgs {
         since,
-        limit
-    );
+        limit,
+        force,
+        fork,
+        resume_from,
+        dry_run,
+        dormant_after: _,
+    } = args;
+    let mut opts = HarvestOpts::from_config(&config.harvest, force, fork)?;
+    let resume_cutoff = resume_from
+        .map(|from| receipts::parse_since(&from, Utc::now()).context("--resume-from"))
+        .transpose()?;
     // Exclusive lock held for the whole run (RAII drop on return / process
     // exit). A second concurrent invocation fails loudly rather than racing.
     let _lock = watermark::acquire_lock(state_path)?;
@@ -556,7 +597,9 @@ pub async fn run_with<R: ExportReader>(
         .await?;
     let parse_rejections = parsed.rejections;
 
-    let opts = HarvestOpts::from_config(&config.harvest, force, fork)?;
+    if let Some(cutoff) = resume_cutoff {
+        opts.republished = republished_since(&receipts::open_default()?, &state, &cutoff)?;
+    }
     let plan = plan_harvest(reader, parsed.export, &opts, &state).await?;
 
     if dry_run {

@@ -104,6 +104,7 @@ fn opts(min_msgs: usize, patterns: &[&str], force: bool) -> HarvestOpts {
         thread_window: Duration::hours(2),
         force,
         fork: false,
+        republished: Default::default(),
     }
 }
 
@@ -454,6 +455,72 @@ async fn force_redistills_published_session() {
 }
 
 #[tokio::test]
+async fn resuming_a_forced_run_skips_only_what_it_already_republished() {
+    let ids = [
+        "871f6428-92d8-4035-a66c-87f6d1edee83",
+        "4ae69e3a-6bde-47d3-946d-c9757f810610",
+    ];
+    let mut export = load(GOLDEN);
+    let mut state = WatermarkState::default();
+    for id in ids {
+        let n_msgs = export.sessions.iter().find(|s| s.session_id == id).unwrap().n_msgs;
+        record_published(&mut state, id, "/v/n.md", n_msgs, "h", "hv-1");
+    }
+    let mut resumed = opts(6, &[], true);
+    resumed.republished.insert(ids[0].to_string());
+    let reader = FakeReader::new(export.clone());
+
+    let plan = plan_harvest(&reader, export.clone(), &resumed, &state).await.unwrap();
+    let publishable: Vec<&str> = plan.publishable().map(|t| t.primary_id.as_str()).collect();
+    assert_eq!(publishable, [ids[1]], "only the unfinished session is forced");
+
+    // The finished session grew after the interrupted run: still a follow-up.
+    export
+        .sessions
+        .iter_mut()
+        .find(|s| s.session_id == ids[0])
+        .unwrap()
+        .n_msgs += 10;
+    let reader = FakeReader::new(export.clone()).with_body(ids[0], msg("more was said"));
+    let plan = plan_harvest(&reader, export, &resumed, &state).await.unwrap();
+    assert_eq!(plan.publishable().count(), 2);
+}
+
+#[test]
+fn republished_since_counts_only_notes_that_landed_after_the_cutoff() {
+    let tmp = TempDir::new().unwrap();
+    let conn = receipts::open_at(&tmp.path().join("receipts.db")).unwrap();
+    let mut state = WatermarkState::default();
+    for (id, trace) in [
+        ("old", "hv-old"),
+        ("new", "hv-new"),
+        ("open", "hv-open"),
+        ("gone", "hv-gone"),
+    ] {
+        record_published(&mut state, id, "/v/n.md", 9, "h", trace);
+        if id != "gone" {
+            receipts::record_received(&conn, trace, IngestMethod::Harvest, ReceiptKind::Session, "x").unwrap();
+        }
+        if id == "old" || id == "new" {
+            assert!(receipts::mark_succeeded(&conn, trace, "/v/n.md", false).unwrap());
+        }
+    }
+    conn.execute(
+        "UPDATE receipts SET terminal_at='2026-07-01T00:00:00Z' WHERE trace_id='hv-old'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE receipts SET terminal_at='2026-07-02T00:00:00Z' WHERE trace_id='hv-new'",
+        [],
+    )
+    .unwrap();
+
+    let done = republished_since(&conn, &state, "2026-07-02T00:00:00Z").unwrap();
+    assert_eq!(done, HashSet::from(["new".to_string()]));
+}
+
+#[tokio::test]
 async fn run_with_dry_run_writes_nothing_and_reports_selection() {
     // `sb borg harvest --dry-run` lists selections/rejections and
     // writes NOTHING. Drives the corrected deterministic golden outcome
@@ -464,9 +531,17 @@ async fn run_with_dry_run_writes_nothing_and_reports_selection() {
     let tmp = TempDir::new().unwrap();
     let state_path = tmp.path().join("harvest-state.json");
 
-    let report = run_with(&reader, &config, &state_path, None, None, false, false, true)
-        .await
-        .expect("dry-run");
+    let report = run_with(
+        &reader,
+        &config,
+        &state_path,
+        RunArgs {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("dry-run");
 
     assert!(report.dry_run);
     assert!(report.outcomes.is_empty(), "dry-run publishes nothing");
@@ -514,13 +589,30 @@ async fn only_an_explicit_since_reads_archived_sessions() {
     let state_path = tmp.path().join("harvest-state.json");
     let since = Some("2026-07-23".to_string());
 
-    run_with(&reader, &config, &state_path, since, None, false, false, true)
-        .await
-        .unwrap();
+    run_with(
+        &reader,
+        &config,
+        &state_path,
+        RunArgs {
+            since,
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     // First run: no cursor yet, falls back to harvest.initial-since.
-    run_with(&reader, &config, &state_path, None, None, false, false, true)
-        .await
-        .unwrap();
+    run_with(
+        &reader,
+        &config,
+        &state_path,
+        RunArgs {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     // Steady state: resumes from the stored cursor.
     WatermarkState {
         cursor: Some(42),
@@ -528,9 +620,17 @@ async fn only_an_explicit_since_reads_archived_sessions() {
     }
     .save(&state_path)
     .unwrap();
-    run_with(&reader, &config, &state_path, None, None, false, false, true)
-        .await
-        .unwrap();
+    run_with(
+        &reader,
+        &config,
+        &state_path,
+        RunArgs {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 
     assert_eq!(*reader.include_archived_calls.lock().unwrap(), [true, false, false]);
 }
@@ -550,9 +650,17 @@ async fn dry_run_surfaces_parse_rejections_but_writes_no_receipt() {
     let tmp = TempDir::new().unwrap();
     let state_path = tmp.path().join("harvest-state.json");
 
-    let report = run_with(&reader, &config, &state_path, None, None, false, false, true)
-        .await
-        .expect("dry-run");
+    let report = run_with(
+        &reader,
+        &config,
+        &state_path,
+        RunArgs {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("dry-run");
 
     assert_eq!(report.parse_rejections.len(), 1, "parse skip surfaced in the report");
     assert_eq!(report.parse_rejections[0].session_id.as_deref(), Some("malformed-aaaa"));
@@ -598,7 +706,7 @@ async fn live_run_writes_parse_skip_receipt_before_cursor_advances() {
     let state_path = tmp.path().join("harvest-state.json");
     assert!(!state_path.exists(), "no watermark yet");
 
-    let report = run_with(&reader, &config, &state_path, None, None, false, false, false)
+    let report = run_with(&reader, &config, &state_path, RunArgs::default())
         .await
         .expect("live run");
     assert_eq!(report.parse_rejections.len(), 1);
