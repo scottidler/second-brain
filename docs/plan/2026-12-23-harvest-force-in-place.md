@@ -2,7 +2,7 @@
 
 **Author:** Scott Idler (via agent)
 **Date:** 2026-12-23
-**Status:** In Review
+**Status:** Implemented
 **Review Passes Completed:** 5/5 (draft; correctness: copy saved before `distilled.yml`, missing criterion result recorded; clarity: which publishes keep the old lookup; edge cases: session missing from the harvest state, superseded notes, hand-renamed notes; excellence: release only after all phases) + panel round 1 folded in (6 must-fix, 12 cheap-win, 2 defer; 0 open, 0 disputed)
 
 ## Summary
@@ -194,15 +194,15 @@ One commit per phase. Release only after Phase 4: Phase 2 alone would let a degr
 
 ## Acceptance Criteria
 
-- [ ] `cargo test -p borg -p sb --test force_updates_in_place` exits 0.
+- [x] `cargo test -p borg -p sb --test force_updates_in_place` exits 0.
   - Observed on main: `cargo test -p borg -p sb --test force_updates_in_place` exits 101, no test target of that name. Phase 4 creates it.
-- [ ] `rg -c 'assert_ne!\(first_path, forced_path, "the fresh note lands under its new id"\)' borg/src/pipeline/session/tests.rs` finds nothing (exit 1).
+- [x] `rg -c 'assert_ne!\(first_path, forced_path, "the fresh note lands under its new id"\)' borg/src/pipeline/session/tests.rs` finds nothing (exit 1).
   - Observed on main: prints `1`. The test asserts today's rename and passes.
-- [ ] `rg -n 'write_distilled_yml' borg/src/pipeline/session.rs` finds at least one line: the write happens after the refusal check.
+- [x] `rg -n 'write_distilled_yml' borg/src/pipeline/session.rs` finds at least one line: the write happens after the refusal check.
   - Observed on main: no output, exit 1.
-- [ ] `rg -n 'latest_note_date|retire_other_notes|retire_prior' borg/src sb/src` finds nothing (exit 1).
+- [x] `rg -n 'latest_note_date|retire_other_notes|retire_prior' borg/src sb/src` finds nothing (exit 1).
   - Observed on main: 34 matching lines.
-- [ ] `sb borg harvest --help` describes `--force` as updating each session's note in place.
+- [x] `sb borg harvest --help` describes `--force` as updating each session's note in place.
   - Observed on main: "Re-distill and re-publish in-scope already-published sessions."
 
 ## Resolved Decisions
