@@ -497,3 +497,88 @@ fn legacy_six_hex_trace_id_still_resolves() {
         .expect("a legacy 6-hex trace id resolves the same as any other opaque string");
     assert_eq!(resolved, abs);
 }
+
+// --- session_notes: the note a replace overwrites ---------------------------------
+
+/// Write a `type: session` note for [`SOURCE`] with the given extra keys.
+fn write_session_note(root: &Path, rel: &str, keys: &str) -> PathBuf {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("---\ntitle: T\nsource: \"{SOURCE}\"\ntype: session\n{keys}---\n\nbody\n"),
+    )
+    .unwrap();
+    path
+}
+
+/// Each case lists its notes best first: every rule is decided by the first
+/// key that differs, and the later keys all point the other way.
+#[test]
+fn session_notes_picks_the_newest_date_then_ingested_then_promoted_then_path() {
+    let cases: [(&str, [(&str, &str); 2]); 5] = [
+        (
+            "date",
+            [
+                ("inbox/z.md", "date: 2026-02-02\ningested: 2026-02-02T00:00:00-08:00\n"),
+                ("notes/a.md", "date: 2026-02-01\ningested: 2026-03-01T00:00:00-08:00\n"),
+            ],
+        ),
+        (
+            "an undated note loses",
+            [
+                ("inbox/z.md", "date: 2026-02-02\n"),
+                ("notes/a.md", "ingested: 2026-03-01T00:00:00-08:00\n"),
+            ],
+        ),
+        (
+            "ingested",
+            [
+                ("inbox/z.md", "date: 2026-02-02\ningested: 2026-02-02T00:00:01-08:00\n"),
+                ("notes/a.md", "date: 2026-02-02\ningested: 2026-02-02T00:00:00-08:00\n"),
+            ],
+        ),
+        (
+            "outside the inbox",
+            [
+                ("notes/z.md", "date: 2026-02-02\n"),
+                ("inbox/a.md", "date: 2026-02-02\n"),
+            ],
+        ),
+        (
+            "path",
+            [
+                ("notes/a.md", "date: 2026-02-02\n"),
+                ("notes/b.md", "date: 2026-02-02\n"),
+            ],
+        ),
+    ];
+    for (name, notes) in cases {
+        let dir = TempDir::new().unwrap();
+        let [current, extra] = notes.map(|(rel, keys)| write_session_note(dir.path(), rel, keys));
+        let found = session_notes(dir.path(), SOURCE).unwrap();
+        assert_eq!(found.current, Some(current), "{name}");
+        assert_eq!(found.extras, [extra], "{name}");
+    }
+}
+
+#[test]
+fn session_notes_leaves_out_other_types_and_never_picks_a_superseded_note() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_note(root, "notes/untyped.md", None, Some(SOURCE), None, None);
+    write_note(root, "notes/survivor.md", None, Some("clyde://another"), None, None);
+    let superseded = write_session_note(root, "notes/old.md", "superseded-by: survivor\n");
+    // A malformed value still marks the note as superseded.
+    let malformed = write_session_note(root, "notes/older.md", "superseded-by:\n");
+
+    let found = session_notes(root, SOURCE).unwrap();
+    assert_eq!(found.current, None);
+    assert_eq!(found.extras, [superseded, malformed]);
+}
+
+#[test]
+fn session_notes_fails_on_a_vault_it_cannot_read() {
+    let dir = TempDir::new().unwrap();
+    assert!(session_notes(&dir.path().join("missing"), SOURCE).is_err());
+}

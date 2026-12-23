@@ -21,7 +21,8 @@ pub struct ReplayOptions {
     pub bootstrap_from_vault: bool,
     pub note: Option<PathBuf>,
     pub dry_run: bool,
-    /// Session replay: keep the older notes beside the fresh one.
+    /// Session replay: rewrite only the note this trace produced, and leave the
+    /// session's other notes.
     pub fork: bool,
 }
 
@@ -579,14 +580,10 @@ async fn replay_session_stage2(
     let meta: crate::harvest::SessionReplayMeta =
         serde_yaml::from_slice(&raw).context("parse staged session replay metadata (members.yml)")?;
 
-    // `ResolveIntent::Replay` is what lands this re-derivation on the note the
-    // trace already produced: the publish path resolves the prior note by
-    // identity (trace + source + body hash) and writes THAT path. `force=true`
-    // is retained for the miss case only - a trace whose note was deleted
-    // republishes as a new note under the bare `{slug}.md` rather than a
-    // `--<id8>` sibling. It never meant "overwrite in place" (the filename stem
-    // is model output, so the bare slug is a file that has never existed); that
-    // misreading is the bug this design fixes.
+    // A replay rewrites the session's current note in place (`replace`). With
+    // `--fork`, `ResolveIntent::Replay` resolves the note this trace produced
+    // by identity (trace + source + body hash) and writes THAT path. Either
+    // way, a session whose note was deleted republishes as a new note.
     // `follows_prior: None` - a stage-2 replay carries no `ThreadDecision` (it
     // never went through `harvest::publish`), so it cannot know a fresh prior
     // entry to back-link. A note that was originally published as a
@@ -600,7 +597,6 @@ async fn replay_session_stage2(
         meta.body_truncated,
         Vec::new(),
         IngestMethod::Harvest,
-        true,
         crate::harvest::identity::ResolveIntent::Replay,
         None,
         !fork,

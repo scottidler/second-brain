@@ -125,7 +125,7 @@ impl FsArtifactStore {
         self.trace_dir(trace_id).join("body.txt")
     }
 
-    fn attachment_path(&self, trace_id: &str, filename: &str) -> PathBuf {
+    pub(crate) fn attachment_path(&self, trace_id: &str, filename: &str) -> PathBuf {
         self.trace_dir(trace_id).join("attachments").join(filename)
     }
 

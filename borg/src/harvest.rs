@@ -62,7 +62,7 @@ pub struct HarvestOpts {
     pub selection: SelectionConfig,
     pub thread_window: Duration,
     pub force: bool,
-    /// With `force`: keep the older notes beside the fresh one.
+    /// With `force`: publish a second note and leave the session's own as it is.
     pub fork: bool,
     /// Primary session ids an interrupted `force` run already republished
     /// (`--resume-from`). `force` does not apply to them, so they follow the
@@ -111,6 +111,10 @@ pub struct ThreadDecision {
     pub total_msgs: i64,
     /// New note / follow-up / skip (with an optional in-place snapshot advance).
     pub decision: Reappearance,
+    /// Rewrite the session's existing note in place, set from THIS thread's own
+    /// `--force` without `--fork`. A session `--resume-from` skips is not
+    /// forced, so when it has grown it is a follow-up and keeps its first note.
+    pub replace: bool,
     /// Full bulk-metadata records for every member (repo, scope, title,
     /// duration, redaction-count, dates), in `created` order. `publish` needs
     /// these for `SessionMetadata`, the note's frontmatter (`repo:`,
@@ -140,8 +144,6 @@ pub struct HarvestPlan {
     pub rejections: Vec<RejectionOutcome>,
     /// The export cursor this run consumed - the watermark advances to it.
     pub new_cursor: i64,
-    /// `--force` without `--fork`: each publish removes the session's older notes.
-    pub retire_prior: bool,
 }
 
 impl HarvestPlan {
@@ -258,6 +260,7 @@ pub async fn plan_harvest<R: ExportReader>(
             member_ids: thread.member_ids(),
             total_msgs: thread.total_msgs(),
             decision,
+            replace: force && !opts.fork,
             members: thread.members.clone(),
         });
     }
@@ -271,7 +274,6 @@ pub async fn plan_harvest<R: ExportReader>(
         threads: decisions,
         rejections,
         new_cursor,
-        retire_prior: opts.force && !opts.fork,
     })
 }
 
@@ -571,6 +573,9 @@ pub async fn run_with<R: ExportReader>(
         dry_run,
         dormant_after: _,
     } = args;
+    if force && !fork && !config.staging.enabled {
+        bail!("harvest: --force overwrites notes and saves each one to staging first, so staging.enabled must be true");
+    }
     let mut opts = HarvestOpts::from_config(&config.harvest, force, fork)?;
     let resume_cutoff = resume_from
         .map(|from| receipts::parse_since(&from, Utc::now()).context("--resume-from"))

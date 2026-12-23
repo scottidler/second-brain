@@ -8,5 +8,6 @@ case "$*" in
   *distill-session*) ;;
   *) echo "stub fabric: no reply for $*" >&2; exit 1 ;;
 esac
+[ ! -f "$dir/during-distill.sh" ] || . "$dir/during-distill.sh"
 [ -f "$dir/reply.yml" ] || { echo "stub fabric: told to fail" >&2; exit 1; }
 cat "$dir/reply.yml"

@@ -958,12 +958,11 @@ pub fn dispatcher_for_session(fabric: &FabricConfig, session_config: SessionConf
 /// range, `body-truncated`) the distiller attaches as `KindPayload::Session`.
 /// `session_config` carries harvest's model/token-cap overrides (resolved by the
 /// caller, which holds `HarvestConfig`/`llm.model`).
-/// Persists `distilled.yml` on success. On any dispatch error returns a
-/// `fallback_distilled` so publish always has a payload - degraded distillation
-/// never blocks the note from landing (the borg degraded-quality contract).
+/// Unlike its siblings it does NOT persist `distilled.yml`: the caller does,
+/// once a copy of any note it overwrites is safe. On any dispatch error returns
+/// a `fallback_distilled` so publish always has a payload.
 pub async fn distill_for_publish_session(
     fabric: &FabricConfig,
-    staging: &StagingConfig,
     trace_id: &str,
     source_url: &str,
     body: &str,
@@ -1006,9 +1005,6 @@ pub async fn distill_for_publish_session(
         fallback,
         elapsed_ms,
     );
-    if let Err(e) = write_distilled_yml(staging, trace_id, &distilled) {
-        log::warn!("[{trace_id}] distill_for_publish_session: persist distilled.yml failed: {e:#}");
-    }
     distilled
 }
 

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stub-fabric.sh");
 const BINARY: &str = "stub-fabric";
 const REPLY: &str = "reply.yml";
+const DURING: &str = "during-distill.sh";
 
 /// One installed stub. Its reply is a file beside it, so a test changes what
 /// the next distill returns without touching the config.
@@ -52,5 +53,18 @@ impl StubFabric {
     /// Fail every later distill, until the next `reply`.
     pub fn fail(&self) {
         std::fs::remove_file(self.dir.join(REPLY)).unwrap();
+    }
+
+    /// Move `from` to `to` while the next distill runs, the way cortex promotes
+    /// a note during the model call. Sourced by the stub, never executed, so it
+    /// cannot hit "text file busy". Later distills find `from` gone and skip it.
+    #[allow(dead_code)]
+    pub fn move_during_distill(&self, from: &Path, to: &Path) {
+        let (from, to) = (from.display(), to.display());
+        std::fs::write(
+            self.dir.join(DURING),
+            format!("[ ! -e '{from}' ] || mv '{from}' '{to}'\n"),
+        )
+        .unwrap();
     }
 }

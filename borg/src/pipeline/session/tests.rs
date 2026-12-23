@@ -179,7 +179,6 @@ async fn stub_fabric_distills_without_a_fallback() {
         "8d6b6ef3",
         "hv-57ab0001",
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -212,7 +211,6 @@ async fn a_failing_stub_fabric_degrades_the_distill() {
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -258,7 +256,6 @@ async fn process_session_inner_publishes_note_with_trace_and_source() {
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -309,7 +306,6 @@ async fn process_session_inner_writes_redacted_key_when_any_member_redacted() {
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -354,7 +350,6 @@ async fn session_governance_is_keys_not_tags() {
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -454,7 +449,7 @@ fn harvest_slug_stem_falls_back_to_trace_id_when_title_sanitizes_to_empty() {
 #[test]
 fn harvest_publish_path_uses_bare_slug_when_free() {
     let dir = TempDir::new().unwrap();
-    let p = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", false);
+    let p = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", "hv-00000001");
     assert_eq!(p, dir.path().join("gha-uv-sync-review.md"));
 }
 
@@ -463,22 +458,13 @@ fn harvest_publish_path_collision_is_deterministic_session_suffix_never_dash_n()
     let dir = TempDir::new().unwrap();
     // A different note already occupies the bare slug.
     std::fs::write(dir.path().join("gha-uv-sync-review.md"), b"other").unwrap();
-    let p = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", false);
+    let p = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", "hv-00000001");
     // Deterministic session-keyed suffix, NOT the order-dependent `-2`.
     assert_eq!(p, dir.path().join("gha-uv-sync-review--871f6428.md"));
     assert!(!p.to_string_lossy().ends_with("-2.md"), "must never use the -N counter");
     // Same session + same collision -> same path every time (idempotent).
-    let p2 = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", false);
+    let p2 = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", "hv-00000001");
     assert_eq!(p, p2);
-}
-
-#[test]
-fn harvest_publish_path_force_overwrites_bare_slug_in_place() {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("gha-uv-sync-review.md"), b"prior").unwrap();
-    // force = a deliberate re-distill: reuse the bare-slug note, do not fork.
-    let p = harvest_publish_path(dir.path(), "gha-uv-sync-review", "871f6428-c866-4c08", true);
-    assert_eq!(p, dir.path().join("gha-uv-sync-review.md"));
 }
 
 /// End-to-end fallback: with no real fabric the distillation degrades and emits
@@ -507,7 +493,6 @@ async fn process_session_inner_names_file_from_title_slug_on_distiller_fallback(
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -551,7 +536,6 @@ async fn process_session_inner_fails_loudly_when_primary_id_missing() {
         false,
         vec![],
         IngestMethod::Harvest,
-        false,
         ResolveIntent::NewNote,
         None,
         false,
@@ -578,9 +562,8 @@ async fn publish_session(
     primary_id: &str,
     trace_id: &str,
     intent: ResolveIntent,
-    force: bool,
 ) -> Result<IngestResult> {
-    publish_session_with_follows(config, title, primary_id, trace_id, intent, force, None, false).await
+    publish_session_with_follows(config, title, primary_id, trace_id, intent, None, false).await
 }
 
 /// [`publish_session`] plus an explicit `follows_prior` - the follow-up
@@ -594,9 +577,8 @@ async fn publish_session_with_follows(
     primary_id: &str,
     trace_id: &str,
     intent: ResolveIntent,
-    force: bool,
     follows_prior: Option<watermark::PublishedEntry>,
-    retire_prior: bool,
+    replace: bool,
 ) -> Result<IngestResult> {
     let mut member = session_record(primary_id, "2026-07-02T04:51:21+00:00", "2026-07-02T06:08:39+00:00", 42);
     member.title = Some(title.to_string());
@@ -608,10 +590,9 @@ async fn publish_session_with_follows(
         false,
         vec![],
         IngestMethod::Harvest,
-        force,
         intent,
         follows_prior,
-        retire_prior,
+        replace,
         config,
         trace_id,
     )
@@ -713,32 +694,18 @@ async fn session_replace_merges_prior_tags_into_the_published_note() {
     let config = test_config(vault_dir.path(), staging_dir.path());
     let trace = "hv-tagsmerge";
 
-    let first = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::NewNote,
-        false,
-    )
-    .await
-    .unwrap();
+    let first = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::NewNote)
+        .await
+        .unwrap();
     let landed = std::path::PathBuf::from(first.note_path.expect("first publish lands a note"));
 
     // Cortex classifies the landed note.
     set_tags_on_disk(&landed, &["ai", "rust"]);
     assert_eq!(tags_of(&landed), vec!["ai".to_string(), "rust".to_string()]);
 
-    let replay = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::Replay,
-        true,
-    )
-    .await
-    .unwrap();
+    let replay = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::Replay)
+        .await
+        .unwrap();
     assert_eq!(
         std::path::PathBuf::from(replay.note_path.expect("replay lands a note")),
         landed,
@@ -766,21 +733,14 @@ async fn replaying_one_trace_three_times_lands_exactly_one_note_at_one_path() {
     let config = test_config(vault_dir.path(), staging_dir.path());
     let trace = "hv-e5d24011";
 
-    let first = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::NewNote,
-        false,
-    )
-    .await
-    .unwrap();
+    let first = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::NewNote)
+        .await
+        .unwrap();
     let landed = std::path::PathBuf::from(first.note_path.expect("first publish lands a note"));
     assert_eq!(landed.file_stem().unwrap(), "review-ci-workflow");
 
     for title in ["Wholly Different Subject", "Third Slug Entirely"] {
-        let replay = publish_session(&config, title, "8d6b6ef3", trace, ResolveIntent::Replay, true)
+        let replay = publish_session(&config, title, "8d6b6ef3", trace, ResolveIntent::Replay)
             .await
             .unwrap();
         assert_eq!(
@@ -818,16 +778,9 @@ async fn replace_preserves_cortex_fields_and_a_user_set_status() {
     let config = test_config(vault_dir.path(), staging_dir.path());
     let trace = "hv-c0de1234";
 
-    let first = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::NewNote,
-        false,
-    )
-    .await
-    .unwrap();
+    let first = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::NewNote)
+        .await
+        .unwrap();
     let landed = std::path::PathBuf::from(first.note_path.unwrap());
     assert_eq!(
         frontmatter_of(&landed).get("status").and_then(|v| v.as_str()),
@@ -847,7 +800,7 @@ async fn replace_preserves_cortex_fields_and_a_user_set_status() {
     std::fs::write(&landed, text).unwrap();
 
     for title in ["Different Slug One", "Different Slug Two", "Different Slug Three"] {
-        publish_session(&config, title, "8d6b6ef3", trace, ResolveIntent::Replay, true)
+        publish_session(&config, title, "8d6b6ef3", trace, ResolveIntent::Replay)
             .await
             .unwrap();
     }
@@ -894,16 +847,9 @@ async fn a_cortex_moved_note_is_resolved_and_its_receipts_row_repaired() {
     )
     .unwrap();
 
-    let first = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::NewNote,
-        false,
-    )
-    .await
-    .unwrap();
+    let first = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::NewNote)
+        .await
+        .unwrap();
     let inbox_path = std::path::PathBuf::from(first.note_path.unwrap());
     assert!(inbox_path.starts_with(vault_dir.path().join("inbox")));
 
@@ -914,16 +860,9 @@ async fn a_cortex_moved_note_is_resolved_and_its_receipts_row_repaired() {
     std::fs::rename(&inbox_path, &moved).unwrap();
     crate::harvest::identity::reset_index_cache_for_tests(vault_dir.path());
 
-    let replay = publish_session(
-        &config,
-        "Some Other Slug",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::Replay,
-        true,
-    )
-    .await
-    .unwrap();
+    let replay = publish_session(&config, "Some Other Slug", "8d6b6ef3", trace, ResolveIntent::Replay)
+        .await
+        .unwrap();
     assert_eq!(
         std::path::PathBuf::from(replay.note_path.unwrap()),
         moved,
@@ -955,7 +894,6 @@ async fn a_follow_up_publishes_a_second_distinct_note() {
         "8d6b6ef3",
         "hv-f1r57000",
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -967,7 +905,6 @@ async fn a_follow_up_publishes_a_second_distinct_note() {
         "8d6b6ef3",
         "hv-f0110w00",
         ResolveIntent::FollowUp,
-        false,
     )
     .await
     .unwrap();
@@ -997,7 +934,6 @@ async fn a_force_reharvest_of_an_unchanged_session_still_forks_a_new_note() {
         "8d6b6ef3",
         "hv-f0rce001",
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -1011,7 +947,6 @@ async fn a_force_reharvest_of_an_unchanged_session_still_forks_a_new_note() {
         "8d6b6ef3",
         "hv-f0rce002",
         ResolveIntent::FollowUp,
-        false,
     )
     .await
     .unwrap();
@@ -1024,9 +959,8 @@ async fn a_force_reharvest_of_an_unchanged_session_still_forks_a_new_note() {
     assert_eq!(all_notes(vault_dir.path()).len(), 2);
 }
 
-/// `--force` without `--fork` is a replace: the fresh note lands under its new
-/// id and the session's older note is removed, so the vault never holds two
-/// notes for one session.
+/// `--force` without `--fork` rewrites the session's note at its current path,
+/// even though the distill names a different slug, so links to it keep working.
 #[tokio::test]
 async fn a_force_reharvest_without_fork_replaces_the_prior_note() {
     let _sandbox = XdgSandbox::new().await;
@@ -1040,7 +974,6 @@ async fn a_force_reharvest_without_fork_replaces_the_prior_note() {
         "8d6b6ef3",
         "hv-r3place1",
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -1048,11 +981,10 @@ async fn a_force_reharvest_without_fork_replaces_the_prior_note() {
 
     let forced = publish_session_with_follows(
         &config,
-        "Review CI Workflow",
+        "Wholly Different Subject",
         "8d6b6ef3",
         "hv-r3place2",
         ResolveIntent::FollowUp,
-        false,
         None,
         true,
     )
@@ -1060,9 +992,14 @@ async fn a_force_reharvest_without_fork_replaces_the_prior_note() {
     .unwrap();
     let forced_path = std::path::PathBuf::from(forced.note_path.unwrap());
 
-    assert_ne!(first_path, forced_path, "the fresh note lands under its new id");
-    assert!(!first_path.exists(), "the prior note is retired");
-    assert_eq!(all_notes(vault_dir.path()), vec![forced_path]);
+    assert_eq!(forced_path, first_path, "the note is rewritten in place");
+    assert_eq!(all_notes(vault_dir.path()), vec![first_path.clone()]);
+    let note = std::fs::read_to_string(&first_path).unwrap();
+    assert!(note.contains("Summary of Wholly Different Subject"), "{note}");
+    assert_eq!(
+        frontmatter_of(&first_path).get("trace").and_then(|v| v.as_str()),
+        Some("hv-r3place2")
+    );
 }
 
 /// Acceptance: "A trace whose note was deleted republishes cleanly as new."
@@ -1076,29 +1013,15 @@ async fn a_trace_whose_note_was_deleted_republishes_as_new() {
     let config = test_config(vault_dir.path(), staging_dir.path());
     let trace = "hv-de1e7ed0";
 
-    let first = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::NewNote,
-        false,
-    )
-    .await
-    .unwrap();
+    let first = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::NewNote)
+        .await
+        .unwrap();
     let first_path = std::path::PathBuf::from(first.note_path.unwrap());
     std::fs::remove_file(&first_path).unwrap();
 
-    let replay = publish_session(
-        &config,
-        "Review CI Workflow",
-        "8d6b6ef3",
-        trace,
-        ResolveIntent::Replay,
-        true,
-    )
-    .await
-    .unwrap();
+    let replay = publish_session(&config, "Review CI Workflow", "8d6b6ef3", trace, ResolveIntent::Replay)
+        .await
+        .unwrap();
     assert!(matches!(replay.status, IngestStatus::Completed));
     let notes = all_notes(vault_dir.path());
     assert_eq!(notes.len(), 1, "republished cleanly, exactly once: {notes:?}");
@@ -1126,7 +1049,6 @@ async fn a_broken_receipts_db_fails_the_publish_closed() {
         "8d6b6ef3",
         "hv-br0ken01",
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .expect_err("a resolver DB error must fail the publish, never publish blind");
@@ -1165,7 +1087,6 @@ async fn a_follow_up_back_links_to_the_prior_notes_current_path_even_after_a_cor
         "8d6b6ef3",
         prior_trace,
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -1191,7 +1112,6 @@ async fn a_follow_up_back_links_to_the_prior_notes_current_path_even_after_a_cor
         "8d6b6ef3",
         "hv-f0110w02",
         ResolveIntent::FollowUp,
-        false,
         Some(prior_entry),
         false,
     )
@@ -1236,7 +1156,6 @@ async fn an_unresolvable_prior_note_omits_follows_and_never_blocks_the_publish()
         "8d6b6ef3",
         "hv-nopr10r1",
         ResolveIntent::FollowUp,
-        false,
         Some(no_trace_entry),
         false,
     )
@@ -1258,7 +1177,6 @@ async fn an_unresolvable_prior_note_omits_follows_and_never_blocks_the_publish()
         "8d6b6ef3",
         "hv-nopr10r2",
         ResolveIntent::FollowUp,
-        false,
         Some(unknown_trace_entry),
         false,
     )
@@ -1294,7 +1212,6 @@ async fn follows_survives_a_replace() {
         "8d6b6ef3",
         prior_trace,
         ResolveIntent::NewNote,
-        false,
     )
     .await
     .unwrap();
@@ -1313,7 +1230,6 @@ async fn follows_survives_a_replace() {
         "8d6b6ef3",
         follow_trace,
         ResolveIntent::FollowUp,
-        false,
         Some(prior_entry),
         false,
     )
@@ -1335,7 +1251,6 @@ async fn follows_survives_a_replace() {
             "8d6b6ef3",
             follow_trace,
             ResolveIntent::Replay,
-            true,
             None,
             false,
         )

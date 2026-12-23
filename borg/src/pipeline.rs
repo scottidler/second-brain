@@ -473,7 +473,7 @@ pub async fn process_content(
                 body_truncated,
                 intent,
                 follows_prior,
-                retire_prior,
+                replace,
             } => {
                 with_hard_timeout(
                     process_session(
@@ -483,10 +483,9 @@ pub async fn process_content(
                         body_truncated,
                         tags,
                         method,
-                        force,
                         intent,
                         follows_prior,
-                        retire_prior,
+                        replace,
                         config,
                         &trace_id,
                     ),

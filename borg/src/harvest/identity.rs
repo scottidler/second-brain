@@ -43,6 +43,7 @@ use rusqlite::Connection;
 use vault::config::ScanConfig;
 use vault::frontmatter::Frontmatter;
 use vault::note::{self, Note};
+use vault::schema::NoteType;
 
 use crate::receipts;
 
@@ -55,6 +56,9 @@ const HARVEST_BODY_HASH_KEY: &str = "harvest-body-hash";
 /// extension, no directory. Imported from the shared contract rather than
 /// re-declared, so this follower cannot drift from what the writers emit.
 use vault::tombstone::SUPERSEDED_BY_KEY;
+
+/// The vault directory cortex promotes notes out of.
+const INBOX_DIR: &str = "inbox";
 
 /// Depth bound on a `superseded-by` chain (Architecture: "a depth bound of
 /// 8"). Guards against a pathological long chain burning cycles even when no
@@ -71,7 +75,8 @@ pub enum ResolveIntent {
     /// Harvest planner said `NewNote`: steps 1-2, plus the crash-recovery
     /// fallback (step 3).
     NewNote,
-    /// Harvest planner said `FollowUp`, or `--force`: never resolves. Returned
+    /// Harvest planner said `FollowUp`, or `--force --fork`: never resolves (a
+    /// `--force` replace finds its note with [`session_notes`]). Returned
     /// unconditionally at the top of [`resolve_prior_note`] - load-bearing
     /// because `classify_reappearance` returns `FollowUp` on `--force` before
     /// consulting the body hash, so an unchanged `--force` re-harvest would
@@ -104,46 +109,59 @@ struct VaultIndex {
 /// vs. per-test tempdirs) never share state.
 static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, VaultIndex>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Every vault note whose `source:` is `source`, from a fresh scan.
-fn scan_source(vault_root: &Path, source: &str) -> Result<Vec<note::Note>> {
-    let mut notes = note::scan_vault(vault_root, &ScanConfig::default())
-        .with_context(|| format!("harvest::identity: scan_vault {}", vault_root.display()))?;
-    notes.retain(|n| n.frontmatter.source.as_deref() == Some(source));
-    Ok(notes)
+/// A session's own harvested notes, as one vault scan found them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionNotes {
+    /// The note a replace overwrites. `None` when the session has no live note.
+    pub current: Option<PathBuf>,
+    /// Its other notes, superseded ones included: a replace removes them.
+    pub extras: Vec<PathBuf>,
 }
 
-/// The newest `date:` among the notes for `source`: the day the note a replace
-/// is about to retire was published. `None` when the session has no dated note.
-pub fn latest_note_date(vault_root: &Path, source: &str) -> Result<Option<String>> {
-    let date = scan_source(vault_root, source)?
-        .into_iter()
-        .filter_map(|n| n.frontmatter.date)
-        .max();
-    log::debug!("harvest::identity::latest_note_date: source={source} date={date:?}");
-    Ok(date)
-}
-
-/// Remove every vault note whose `source:` is `source`, except `keep`.
+/// Find the notes of the session `source` names (`clyde://<primary-id>`).
 ///
-/// A forced re-harvest or a session replay publishes a fresh note under a new
-/// id; without `--fork` that is a replace, so the older notes for the same
-/// session go (through `rkvr`, recoverable). Scans the vault fresh rather than
-/// trusting the memoized index: it only adds paths, so it can name a file
-/// cortex already moved.
-pub fn retire_other_notes(vault_root: &Path, source: &str, keep: &Path) -> Result<Vec<PathBuf>> {
-    let keep = canonical_or(keep);
-    let stale: Vec<PathBuf> = scan_source(vault_root, source)?
-        .iter()
-        .map(|n| vault_root.join(&n.path))
-        .filter(|p| canonical_or(p) != keep)
+/// Only a `type: session` note is the session's own: a hand-written note can
+/// cite a session in `source:`, so it is logged and left out of both lists. A
+/// superseded note is never `current` and its chain is never followed, because
+/// it can end at another session's note. Of the rest `current` is the newest
+/// `date:`, then the newest `ingested:`, then a note outside `inbox/` (cortex
+/// promotes by copy then delete, so a scan can see both), then the first path.
+///
+/// Scans fresh rather than reading the memoized index, which goes stale as soon
+/// as cortex moves a note. The body hash is not compared: a cleaned transcript
+/// changes it.
+pub fn session_notes(vault_root: &Path, source: &str) -> Result<SessionNotes> {
+    let (own, foreign): (Vec<Note>, Vec<Note>) = note::scan_vault(vault_root, &ScanConfig::default())
+        .with_context(|| format!("harvest::identity: scan_vault {}", vault_root.display()))?
+        .into_iter()
+        .filter(|n| n.frontmatter.source.as_deref() == Some(source))
+        .partition(|n| n.frontmatter.note_type.as_deref() == Some(NoteType::Session.as_str()));
+    for n in &foreign {
+        log::info!(
+            "harvest::identity::session_notes: {} cites {source} but is type {:?}, not the session's own note - left alone",
+            n.path.display(),
+            n.frontmatter.note_type
+        );
+    }
+
+    let (superseded, mut live): (Vec<Note>, Vec<Note>) = own
+        .into_iter()
+        .partition(|n| n.frontmatter.extra.contains_key(SUPERSEDED_BY_KEY));
+    live.sort_by(|a, b| {
+        let (fa, fb) = (&a.frontmatter, &b.frontmatter);
+        fb.date
+            .cmp(&fa.date)
+            .then_with(|| fb.ingested.cmp(&fa.ingested))
+            .then_with(|| a.path.starts_with(INBOX_DIR).cmp(&b.path.starts_with(INBOX_DIR)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut live = live.into_iter().map(|n| vault_root.join(&n.path));
+    let current = live.next();
+    let extras: Vec<PathBuf> = live
+        .chain(superseded.iter().map(|n| vault_root.join(&n.path)))
         .collect();
-    log::debug!(
-        "harvest::identity::retire_other_notes: source={source} keep={} stale={}",
-        keep.display(),
-        stale.len()
-    );
-    crate::rkvr::remove(&stale)?;
-    Ok(stale)
+    log::debug!("harvest::identity::session_notes: source={source} current={current:?} extras={extras:?}");
+    Ok(SessionNotes { current, extras })
 }
 
 /// Resolve the note this publish should REPLACE, if any. Absolute path or

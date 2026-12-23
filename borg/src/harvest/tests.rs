@@ -755,3 +755,170 @@ async fn live_run_writes_parse_skip_receipt_before_cursor_advances() {
         None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
     }
 }
+
+// ---- `--force` without `--fork`: a replace.
+
+const SINGLE_ID: &str = "2dda6936-3fb5-47bc-9c88-9306416bdb11";
+
+/// Temp directories for live runs of [`SINGLE`] on the stub distiller.
+struct LiveRun {
+    vault: TempDir,
+    staging: TempDir,
+    state: TempDir,
+    config: crate::config::Config,
+}
+
+impl LiveRun {
+    fn new() -> Self {
+        crate::pipeline::permits::GENERAL_PERMITS.init(4);
+        crate::pipeline::permits::HEAVY_PERMITS.init(2);
+        let (vault, staging, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let mut config = crate::config::Config::default();
+        config.harvest.min_msgs = 6;
+        config.vault.root_path = Some(vault.path().to_string_lossy().to_string());
+        config.staging.enabled = true;
+        config.staging.root = staging.path().to_path_buf();
+        config.fabric.binary = crate::stub_fabric::StubFabric::install(staging.path()).binary();
+        // Absent on purpose: the loaded vocabulary is cached process-wide.
+        config.tags.canonical_path = staging.path().join("no-such-canonical-tags.yml");
+        config.tags.mapping_path = staging.path().join("no-such-tag-mapping.yml").display().to_string();
+        Self {
+            vault,
+            staging,
+            state,
+            config,
+        }
+    }
+
+    fn state_path(&self) -> std::path::PathBuf {
+        self.state.path().join("harvest-state.json")
+    }
+
+    /// Harvest [`SINGLE`] with `n_msgs` messages, distilled under `slug`.
+    async fn harvest(&self, slug: &str, n_msgs: i64, args: RunArgs) -> HarvestReport {
+        crate::stub_fabric::StubFabric::at(&self.config.fabric.binary).reply(slug, &format!("Summary of {slug}"));
+        let mut export = load(SINGLE);
+        export.sessions[0].n_msgs = n_msgs;
+        let reader = FakeReader::new(export).with_body(SINGLE_ID, msg(&format!("{n_msgs} messages")));
+        let report = run_with(&reader, &self.config, &self.state_path(), args).await.unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        let result = &report.outcomes[0].result;
+        assert!(
+            matches!(result.status, crate::types::IngestStatus::Completed),
+            "{result:?}"
+        );
+        report
+    }
+
+    fn note_of(report: &HarvestReport) -> std::path::PathBuf {
+        report.outcomes[0].result.note_path.as_deref().unwrap().into()
+    }
+
+    fn notes_in_inbox(&self) -> usize {
+        std::fs::read_dir(self.vault.path().join("inbox")).unwrap().count()
+    }
+}
+
+fn forced() -> RunArgs {
+    RunArgs {
+        force: true,
+        ..Default::default()
+    }
+}
+
+/// The state file can be lost, or never have recorded the session, while its
+/// note exists. The planner then calls the session new, and force still means
+/// the note it has.
+#[tokio::test]
+async fn a_forced_session_missing_from_the_state_is_a_replace() {
+    let data_home = TempDir::new().unwrap();
+    with_xdg_data_home(data_home.path(), || async {
+        let live = LiveRun::new();
+        let first = live.harvest("first-slug", 70, RunArgs::default()).await;
+        assert!(!first.plan.threads[0].replace, "a nightly harvest never replaces");
+        std::fs::remove_file(live.state_path()).unwrap();
+
+        let second = live.harvest("second-slug", 90, forced()).await;
+
+        assert_eq!(second.plan.threads[0].decision, Reappearance::NewNote);
+        assert!(second.plan.threads[0].replace);
+        assert_eq!(LiveRun::note_of(&second), LiveRun::note_of(&first));
+        assert_eq!(live.notes_in_inbox(), 1);
+        let raw = std::fs::read_to_string(LiveRun::note_of(&second)).unwrap();
+        assert!(raw.contains("Summary of second-slug"), "{raw}");
+        // The copy went to the forced run's own trace.
+        let staged = live
+            .staging
+            .path()
+            .join(&second.outcomes[0].trace_id)
+            .join("attachments");
+        let copies = std::fs::read_dir(staged)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("replaced-"))
+            .count();
+        assert_eq!(copies, 1);
+    })
+    .await;
+}
+
+/// `--resume-from` takes force off a session the interrupted run finished. One
+/// that has grown since is an ordinary follow-up: a second note, first one kept.
+#[tokio::test]
+async fn a_resumed_session_that_grew_is_a_follow_up_and_keeps_its_first_note() {
+    let data_home = TempDir::new().unwrap();
+    with_xdg_data_home(data_home.path(), || async {
+        let live = LiveRun::new();
+        let first = LiveRun::note_of(&live.harvest("first-slug", 70, RunArgs::default()).await);
+        let before = std::fs::read(&first).unwrap();
+
+        let resumed = RunArgs {
+            resume_from: Some("1h".to_string()),
+            ..forced()
+        };
+        let report = live.harvest("second-slug", 90, resumed).await;
+
+        let thread = &report.plan.threads[0];
+        assert!(matches!(thread.decision, Reappearance::FollowUp { .. }));
+        assert!(
+            !thread.replace,
+            "force does not reach a session the run already finished"
+        );
+        assert_ne!(LiveRun::note_of(&report), first);
+        assert_eq!(std::fs::read(&first).unwrap(), before, "the first note is untouched");
+        assert_eq!(live.notes_in_inbox(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_forced_replace_requires_staging() {
+    let reader = FakeReader::new(load(SINGLE));
+    let mut config = crate::config::Config::default();
+    config.staging.enabled = false;
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("harvest-state.json");
+    for (fork, dry_run) in [(false, false), (false, true), (true, true)] {
+        let args = RunArgs {
+            fork,
+            dry_run,
+            ..forced()
+        };
+        let result = run_with(&reader, &config, &state_path, args).await;
+        if fork {
+            result.expect("--fork overwrites nothing");
+            assert_eq!(reader.include_archived_calls.lock().unwrap().len(), 1);
+        } else {
+            let err = result.expect_err("no staging, no copy of the note");
+            assert!(format!("{err:#}").contains("staging.enabled"), "{err:#}");
+            assert!(
+                reader.include_archived_calls.lock().unwrap().is_empty(),
+                "it must fail before clyde is asked for anything"
+            );
+        }
+    }
+}

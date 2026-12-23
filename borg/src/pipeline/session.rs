@@ -9,9 +9,11 @@
 //! render + publish, not fetch.
 
 use super::*;
+use crate::config::StagingConfig;
 use crate::harvest::contract::SessionRecord;
-use crate::harvest::identity::{self, ResolveIntent};
+use crate::harvest::identity::{self, ResolveIntent, SessionNotes};
 use crate::harvest::watermark;
+use crate::stages::artifact::{ArtifactStore, FsArtifactStore};
 use chrono::{DateTime, FixedOffset};
 use distillers::{SessionConfig, SessionMetadata};
 use std::collections::{BTreeMap, HashSet};
@@ -22,9 +24,9 @@ use vault::schema::TAGS_KEY;
 /// UUIDs; the first 8 hex chars are ample to separate two same-slug sessions.
 const SESSION_SLUG_SUFFIX_LEN: usize = 8;
 
-/// Held from choosing a session note's filename until the note is written and
-/// its older copies retired: concurrent harvest threads that pick the same slug
-/// would otherwise both see the name free, and one would overwrite the other.
+/// Held from choosing the note a publish writes until it is written and the
+/// session's other notes are removed: concurrent harvest threads that pick the
+/// same slug would otherwise both see the name free, and one would fail.
 static NOTE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Resolve a harvest session note's filename stem (harvest-content-slug-naming).
@@ -63,27 +65,34 @@ pub(crate) fn harvest_note_title(slug: Option<&str>, clyde_title: &str) -> Strin
 /// re-harvests (a re-run can renumber notes, breaking the watermark idempotency
 /// contract). A harvest collision on the content-slug is instead disambiguated
 /// with a suffix derived from the PRIMARY SESSION ID, so the same session always
-/// resolves to the same filename regardless of publish order. `force` (a
-/// deliberate re-distill) overwrites the bare-slug note in place.
+/// resolves to the same filename regardless of publish order. When that name is
+/// taken too (a session's third note under one slug), the trace id is added:
+/// also fixed per publish, and it never overwrites the session's second note.
 ///
-/// This names a NEW note only. A trace that already has a landed note never
-/// reaches here: `process_session_inner` resolves that note through
-/// `harvest::identity::resolve_prior_note` and short-circuits to its current
-/// path (design doc `2026-08-15-harvest-note-identity-trace-keyed-replace.md`,
-/// which is also why `force` is no longer what makes a replay land in place).
+/// This names a NEW note only. A publish that overwrites a note takes that
+/// note's current path instead, see `process_session_inner`.
 ///
 /// The residual "which of two same-slug sessions gets the bare slug" question is
 /// deliberately NOT resolved here: cortex's association sweep merges or
 /// cross-links same-base-slug notes by similarity (`cortex.yml` threshold). The
 /// filename is display/addressing only; the load-bearing identity anchor stays
 /// the session id in frontmatter and the receipts DB, never the filename.
-fn harvest_publish_path(dir: &std::path::Path, slug_stem: &str, primary_id: &str, force: bool) -> std::path::PathBuf {
+fn harvest_publish_path(
+    dir: &std::path::Path,
+    slug_stem: &str,
+    primary_id: &str,
+    trace_id: &str,
+) -> std::path::PathBuf {
     let base = dir.join(format!("{slug_stem}.md"));
-    if force || !base.exists() {
+    if !base.exists() {
         return base;
     }
     let short: String = primary_id.chars().take(SESSION_SLUG_SUFFIX_LEN).collect();
-    dir.join(format!("{slug_stem}--{short}.md"))
+    let by_session = dir.join(format!("{slug_stem}--{short}.md"));
+    if !by_session.exists() {
+        return by_session;
+    }
+    dir.join(format!("{slug_stem}--{short}--{trace_id}.md"))
 }
 
 /// Frontmatter keys this handler adds on top of [`markdown::RENDER_NOTE_KEYS`]
@@ -195,7 +204,7 @@ struct PriorFrontmatter {
 ///
 /// Fails CLOSED on an unreadable or unparseable note: the alternative is to
 /// overwrite it with a note that has silently lost its cortex classification
-/// and quality fields. The resolver parsed this same file moments earlier, so
+/// and quality fields. The lookup parsed this same file moments earlier, so
 /// reaching either error means the file changed underneath us.
 fn read_prior_frontmatter(path: &Path) -> Result<PriorFrontmatter> {
     let raw =
@@ -383,6 +392,55 @@ fn render_follows_link(stem: &str) -> String {
     format!("**Follows:** [[{stem}]]\n\n")
 }
 
+/// Save the note a publish is about to overwrite as
+/// `attachments/replaced-<unix-seconds>.md` under the publish's own trace, then
+/// confirm the note is still there: cortex moves notes without taking borg's
+/// lock. The timestamp keeps a second replay from erasing the first copy.
+fn save_replaced_note(staging: &StagingConfig, trace_id: &str, target: &Path) -> Result<()> {
+    let bytes = std::fs::read(target).with_context(|| format!("read the note being replaced: {}", target.display()))?;
+    let store = FsArtifactStore::from_config(staging);
+    let filename = format!("replaced-{}.md", chrono::Utc::now().timestamp());
+    store
+        .write_attachment(trace_id, &filename, &bytes)
+        .with_context(|| format!("save a copy of the note being replaced: {}", target.display()))?;
+    log::info!(
+        "[{trace_id}] saved the note being replaced: {} -> {}",
+        target.display(),
+        store.attachment_path(trace_id, &filename).display()
+    );
+    eyre::ensure!(
+        target.is_file(),
+        "the note being replaced moved while its copy was saved, so nothing was changed: {}",
+        target.display()
+    );
+    Ok(())
+}
+
+/// Remove a session's other notes after a replace landed (through `rkvr`,
+/// recoverable). The note is already written, so a failure is logged rather
+/// than reported as a failed publish. An extra cortex already moved is skipped.
+fn remove_extras(trace_id: &str, extras: &[PathBuf]) {
+    let existing: Vec<&PathBuf> = extras.iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return;
+    }
+    match crate::rkvr::remove(&existing) {
+        Ok(()) => log::info!(
+            "[{trace_id}] replace removed the session's other note(s): {}",
+            display_paths(&existing)
+        ),
+        Err(e) => log::error!(
+            "[{trace_id}] the note landed, but the session's other note(s) could not be removed: {}: {e:#}",
+            display_paths(&existing)
+        ),
+    }
+}
+
+fn display_paths(paths: &[&PathBuf]) -> String {
+    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    names.join(", ")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_session(
     body: &str,
@@ -391,10 +449,9 @@ pub(crate) async fn process_session(
     body_truncated: bool,
     tags: Vec<String>,
     method: IngestMethod,
-    force: bool,
     intent: ResolveIntent,
     follows_prior: Option<watermark::PublishedEntry>,
-    retire_prior: bool,
+    replace: bool,
     config: &Config,
     trace_id: &str,
 ) -> IngestResult {
@@ -406,10 +463,9 @@ pub(crate) async fn process_session(
         body_truncated,
         tags,
         method,
-        force,
         intent,
         follows_prior,
-        retire_prior,
+        replace,
         config,
         trace_id,
     )
@@ -449,10 +505,9 @@ pub(crate) async fn process_session_inner(
     body_truncated: bool,
     tags: Vec<String>,
     method: IngestMethod,
-    force: bool,
     intent: ResolveIntent,
     follows_prior: Option<watermark::PublishedEntry>,
-    retire_prior: bool,
+    replace: bool,
     config: &Config,
     trace_id: &str,
 ) -> Result<IngestResult> {
@@ -471,14 +526,19 @@ pub(crate) async fn process_session_inner(
     let session_metadata = build_session_metadata(members, primary_id, body_truncated);
     let source_url = format!("clyde://{primary_id}");
 
-    // Resolve BEFORE naming anything (design doc: "Resolve before you name").
     // `body` here is the same canonical transcript the harvest runner hashed
     // for the watermark (`harvest/publish.rs`) and the same bytes staging
     // wrote to `body.txt`, so this hash agrees across the live and replay
     // paths - asserted by `borg/tests/body_hash_agrees_across_paths.rs`.
     let body_hash = watermark::body_hash(body);
     let vault_root = config.vault_root()?;
-    let prior_note = resolve_prior_note(&vault_root, trace_id, &source_url, &body_hash, intent)?;
+    // A replace looks its note up under the write lock instead, after the model
+    // call: cortex can move the note while the model runs.
+    let prior_note = if replace {
+        None
+    } else {
+        resolve_prior_note(&vault_root, trace_id, &source_url, &body_hash, intent)?
+    };
 
     // harvest.model empty inherits llm.model (design doc: Distillation >
     // Model, the established per-feature override precedent).
@@ -500,7 +560,6 @@ pub(crate) async fn process_session_inner(
 
     let distilled = crate::stages::distill::distill_for_publish_session(
         &config.fabric,
-        &config.staging,
         trace_id,
         &source_url,
         body,
@@ -604,33 +663,49 @@ pub(crate) async fn process_session_inner(
     }
 
     let _write_guard = NOTE_WRITE_LOCK.lock().await;
-    // A resolved prior note short-circuits the slug-derived naming entirely
-    // (design doc: Architecture - "if this trace already has a landed note,
-    // write to that note's current path"). `harvest_publish_path` keeps its
-    // signature and its role: naming a NEW note.
-    let note_path = match &prior_note {
-        Some(resolved) => {
+    let SessionNotes {
+        current: target,
+        extras,
+    } = if replace {
+        identity::session_notes(&vault_root, &source_url).context("find the session's current note")?
+    } else {
+        SessionNotes {
+            current: prior_note,
+            extras: Vec::new(),
+        }
+    };
+    if replace && target.is_none() && follows_prior.is_some() {
+        log::warn!(
+            "[{trace_id}] the harvest state records a note for {source_url}, but none was found \
+             (deleted, or its frontmatter does not parse) - publishing a new note"
+        );
+    }
+
+    // The copy comes before `distilled.yml`: a replay's trace already holds the
+    // distillation the note was made from, and a failed copy must leave both.
+    if let Some(target) = &target
+        && (replace || intent == ResolveIntent::Replay)
+    {
+        save_replaced_note(&config.staging, trace_id, target)?;
+    }
+    if let Err(e) = crate::stages::distill::write_distilled_yml(&config.staging, trace_id, &distilled) {
+        log::warn!("[{trace_id}] process_session_inner: persist distilled.yml failed: {e:#}");
+    }
+
+    let note_path = match &target {
+        Some(existing) => {
             log::info!(
-                "[{trace_id}] session note resolves to an existing note - replacing in place: {} \
+                "[{trace_id}] session note exists - replacing in place: {} \
                  (fresh slug would have been {slug_stem:?})",
-                resolved.display()
+                existing.display()
             );
-            resolved.clone()
+            existing.clone()
         }
         None => {
             let dest_path = config.inbox_dir()?;
             std::fs::create_dir_all(&dest_path).context("Failed to create destination directory")?;
-            harvest_publish_path(&dest_path, &slug_stem, primary_id, force)
+            harvest_publish_path(&dest_path, &slug_stem, primary_id, trace_id)
         }
-    };
-
-    // A replace keeps the day the session was first noted: `date:` is what the
-    // daily and weekly digests select on, so stamping today would move every
-    // re-harvested session into tomorrow's digest. `ingested:` records the rerun.
-    let original_date = if retire_prior {
-        identity::latest_note_date(&vault_root, &source_url).context("read the date of the note being replaced")?
-    } else {
-        None
     };
 
     // `slug:` names the file it actually lives in - on a replace that is the
@@ -659,16 +734,18 @@ pub(crate) async fn process_session_inner(
     // plain replace/replay falls back to whatever the note being replaced
     // already carried, so the key (and the body wikilink re-derived from it
     // below) survives a replay untouched. `None` for a brand-new,
-    // never-published note, and whenever `retire_prior` is set: `follows:`
-    // only ever names an older note of this same session, and
-    // `retire_other_notes` removes every one of those below.
+    // never-published note, and on every replace: `follows:` only ever names
+    // an older note of this same session, and a replace leaves just one.
     let mut follows_stem: Option<String> = follows_prior
         .as_ref()
-        .filter(|_| !retire_prior)
+        .filter(|_| !replace)
         .and_then(|prior| resolve_follows_stem(&vault_root, trace_id, &source_url, prior));
+    // A replace keeps the day the session was first noted: `date:` is what the
+    // daily and weekly digests select on, so stamping today would move every
+    // re-harvested session into tomorrow's digest. `ingested:` records the rerun.
     let mut replaced_date: Option<String> = None;
-    if let Some(resolved) = &prior_note {
-        let prior = read_prior_frontmatter(resolved)?;
+    if let Some(existing) = &target {
+        let prior = read_prior_frontmatter(existing)?;
         replaced_date = prior.date;
         if let Some(prior_status) = prior.status {
             // Carried as a raw value rather than through `NoteContent.status`
@@ -678,7 +755,7 @@ pub(crate) async fn process_session_inner(
             status = None;
             frontmatter_additions.insert(STATUS_KEY.to_string(), prior_status);
         }
-        if follows_stem.is_none() && !retire_prior {
+        if follows_stem.is_none() && !replace {
             follows_stem = prior.follows;
         }
         if let Some(prior_tags) = prior.tags {
@@ -743,28 +820,29 @@ pub(crate) async fn process_session_inner(
     };
 
     let mut rendered = markdown::render_note(&note, &config.frontmatter);
-    if let Some(date) = original_date.or(replaced_date) {
+    if let Some(date) = replaced_date {
         rendered = atomic::apply_original_date(&rendered, &date);
     }
 
-    vault::note::write_atomic(&note_path, rendered.as_bytes()).context("Failed to write session note to vault")?;
+    if target.is_some() {
+        vault::note::write_atomic(&note_path, rendered.as_bytes()).context("Failed to write session note to vault")?;
+    } else {
+        let created = vault::note::write_atomic_new(&note_path, rendered.as_bytes())
+            .context("Failed to write session note to vault")?;
+        eyre::ensure!(
+            created,
+            "another note already holds the filename for this session's new note, so nothing was written: {}",
+            note_path.display()
+        );
+    }
 
     log::info!(
         "[{trace_id}] Wrote session note: {} (members={} replaced={})",
         note_path.display(),
         members.len(),
-        prior_note.is_some()
+        target.is_some()
     );
-    if retire_prior {
-        let retired = identity::retire_other_notes(&vault_root, &source_url, &note_path)
-            .context("retire the session's older notes after a replace")?;
-        if !retired.is_empty() {
-            log::info!(
-                "[{trace_id}] replace retired {} older note(s) for {source_url}",
-                retired.len()
-            );
-        }
-    }
+    remove_extras(trace_id, &extras);
 
     // Repair the trace's recorded note_path (terminal-state-safe, so it works
     // for a replay too, which never reaches `process_content`'s receipts

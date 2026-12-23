@@ -73,12 +73,7 @@ pub async fn publish_plan<R: ExportReader>(
     );
     let mut outcomes = Vec::with_capacity(publishable.len());
     let mut finished = stream::iter(publishable.into_iter().enumerate())
-        .map(|(position, thread)| async move {
-            (
-                position,
-                publish_thread(reader, config, thread, plan.retire_prior).await,
-            )
-        })
+        .map(|(position, thread)| async move { (position, publish_thread(reader, config, thread).await) })
         .buffer_unordered(concurrency);
     while let Some((position, (outcome, landed))) = finished.next().await {
         if let Some(landed) = landed {
@@ -126,7 +121,6 @@ async fn publish_thread<R: ExportReader>(
     reader: &R,
     config: &Config,
     thread: &ThreadDecision,
-    retire_prior: bool,
 ) -> (PublishOutcome, Option<Landed>) {
     log::debug!(
         "harvest::publish::publish_thread: primary={} trace={} members={}",
@@ -134,7 +128,7 @@ async fn publish_thread<R: ExportReader>(
         thread.trace_id,
         thread.member_ids.len()
     );
-    match publish_thread_inner(reader, config, thread, retire_prior).await {
+    match publish_thread_inner(reader, config, thread).await {
         Ok((result, landed)) => (
             PublishOutcome {
                 primary_id: thread.primary_id.clone(),
@@ -179,7 +173,6 @@ async fn publish_thread_inner<R: ExportReader>(
     reader: &R,
     config: &Config,
     thread: &ThreadDecision,
-    retire_prior: bool,
 ) -> Result<(IngestResult, Option<Landed>)> {
     // Fetch every member's parsed body. Planning only fetches a body for the
     // deep re-appearance check (a `NewNote`/cheap-filter `Skip` decision has
@@ -216,9 +209,9 @@ async fn publish_thread_inner<R: ExportReader>(
 
     // Publish intent, threaded from the planner's re-appearance decision
     // (trace-keyed-replace design). `NewNote` gets the crash-recovery
-    // fallback; `FollowUp` - which is also what `--force` produces
-    // (`classify_reappearance` returns it before consulting the body hash) -
-    // never resolves a prior note, because a follow-up is a brand new note.
+    // fallback; `FollowUp` never resolves a prior note, because a follow-up is
+    // a brand new note. A replace ignores the intent for the lookup and finds
+    // the session's own note.
     let intent = match &thread.decision {
         Reappearance::NewNote => ResolveIntent::NewNote,
         Reappearance::FollowUp { .. } => ResolveIntent::FollowUp,
@@ -249,15 +242,11 @@ async fn publish_thread_inner<R: ExportReader>(
         body_truncated,
         intent,
         follows_prior,
-        retire_prior,
+        replace: thread.replace,
     };
-    // `force` stays false here regardless of `--force`: `--force` (design
-    // doc API) means "re-distill this in-scope published id", which planning
-    // already expresses as a `FollowUp` decision - a brand new note, never an
-    // overwrite of the prior one (notes are immutable once published). The
-    // pipeline's own `force` parameter means "overwrite a same-filename
-    // collision in place", a distinct and narrower concept this loop never
-    // wants.
+    // `force` stays false here regardless of `--force`: the pipeline's own
+    // `force` parameter means "overwrite a same-filename collision", which the
+    // session handler never does. `--force` travels as `replace` above.
     let result = pipeline::process_content(
         content,
         Vec::new(),
