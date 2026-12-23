@@ -545,6 +545,35 @@ fn batch_lines_render_sealed_seal_failed_and_nothing_queued() {
 }
 
 #[test]
+fn the_harvest_header_counts_failures_apart_from_published_threads() {
+    use borg::types::{IngestResult, IngestStatus};
+    let failed = || IngestStatus::Failed { reason: "boom".into() };
+    let header = |statuses: Vec<IngestStatus>| {
+        let outcomes: Vec<_> = statuses
+            .into_iter()
+            .map(|status| borg::harvest::publish::PublishOutcome {
+                primary_id: "s".into(),
+                trace_id: "hv-1".into(),
+                result: IngestResult {
+                    status,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        render_published_header(&outcomes)
+    };
+    assert_eq!(
+        header(vec![IngestStatus::Completed, failed(), IngestStatus::Completed]),
+        "Published 2 thread(s), 1 failed:"
+    );
+    assert_eq!(
+        header(vec![IngestStatus::Completed]),
+        "Published 1 thread(s), 0 failed:"
+    );
+    assert_eq!(header(vec![failed()]), "Published 0 thread(s), 1 failed:");
+}
+
+#[test]
 fn harvest_resume_from_only_applies_to_a_forced_run() {
     let forced = HarvestHarness::try_parse_from(["sb", "--force", "--resume-from", "2h"]).unwrap();
     assert_eq!(forced.harvest.resume_from.as_deref(), Some("2h"));

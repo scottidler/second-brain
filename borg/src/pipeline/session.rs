@@ -17,6 +17,7 @@ use crate::stages::artifact::{ArtifactStore, FsArtifactStore};
 use chrono::{DateTime, FixedOffset};
 use distillers::{SessionConfig, SessionMetadata};
 use std::collections::{BTreeMap, HashSet};
+use vault::distilled::Distilled;
 use vault::schema::TAGS_KEY;
 
 /// Length of the primary-session-id prefix used to disambiguate a harvest
@@ -416,6 +417,51 @@ fn save_replaced_note(staging: &StagingConfig, trace_id: &str, target: &Path) ->
     Ok(())
 }
 
+/// Staged copy of a distillation [`refuse_degraded`] rejected, raw model output
+/// included.
+const REFUSED_DISTILLED_FILE: &str = "refused-distilled.yml";
+
+/// The result of a publish that would have overwritten `target` with a degraded
+/// distillation: a quality-gate failure with the note left as it is. The
+/// distillation is staged for forensics; if that fails, the refusal stands and
+/// the reason does not name a file.
+fn refuse_degraded(
+    staging: &StagingConfig,
+    trace_id: &str,
+    target: &Path,
+    distilled: &Distilled,
+    method: IngestMethod,
+) -> IngestResult {
+    let store = FsArtifactStore::from_config(staging);
+    let saved = serde_yaml::to_string(distilled)
+        .context("serialize the refused distillation")
+        .and_then(|yaml| store.write_attachment(trace_id, REFUSED_DISTILLED_FILE, yaml.as_bytes()));
+    let cause = distilled
+        .meta
+        .validation
+        .fallback_reason
+        .as_deref()
+        .unwrap_or("enumeration-shortfall");
+    let mut reason = format!(
+        "the new distillation is degraded ({cause}), so the existing note was not overwritten: {}",
+        target.display()
+    );
+    match saved {
+        Ok(()) => reason.push_str(&format!(
+            " (rejected distillation: {})",
+            store.attachment_path(trace_id, REFUSED_DISTILLED_FILE).display()
+        )),
+        Err(e) => log::error!("[{trace_id}] could not stage the refused distillation: {e:#}"),
+    }
+    log::warn!("[{trace_id}] {reason}");
+    IngestResult {
+        status: IngestStatus::Failed { reason },
+        method: Some(method),
+        failure_stage: Some(vault::receipts::FailureStage::QualityBlocked),
+        ..Default::default()
+    }
+}
+
 /// Remove a session's other notes after a replace landed (through `rkvr`,
 /// recoverable). The note is already written, so a failure is logged rather
 /// than reported as a failed publish. An extra cortex already moved is skipped.
@@ -473,7 +519,7 @@ pub(crate) async fn process_session(
     {
         Ok(mut result) => {
             let elapsed = start.elapsed();
-            log::info!("[{trace_id}] Session pipeline completed in {elapsed:.2?}");
+            log::info!("[{trace_id}] Session pipeline finished in {elapsed:.2?}");
             result.elapsed_secs = Some(elapsed.as_secs_f64());
             result
         }
@@ -681,11 +727,19 @@ pub(crate) async fn process_session_inner(
         );
     }
 
+    // Nightly crash recovery overwrites a note too, but is not refused: the
+    // session would stay out of the harvest state and get a second note later.
+    // The distiller's flag only: a failed tag classifier loses nothing, because
+    // the old tags are merged in.
+    //
     // The copy comes before `distilled.yml`: a replay's trace already holds the
     // distillation the note was made from, and a failed copy must leave both.
     if let Some(target) = &target
         && (replace || intent == ResolveIntent::Replay)
     {
+        if distilled.meta.validation.is_degraded() {
+            return Ok(refuse_degraded(&config.staging, trace_id, target, &distilled, method));
+        }
         save_replaced_note(&config.staging, trace_id, target)?;
     }
     if let Err(e) = crate::stages::distill::write_distilled_yml(&config.staging, trace_id, &distilled) {

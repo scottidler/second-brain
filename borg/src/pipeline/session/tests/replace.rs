@@ -1,5 +1,6 @@
 //! A replace rewrites the session's note in place: which note it picks, what it
-//! carries over, what it saves first, and what it never touches.
+//! carries over, what it saves first, and what it never touches. When it refuses
+//! is in `replace/refuse.rs`.
 
 use super::*;
 
@@ -171,9 +172,15 @@ impl Published {
 
     /// Publish this session again with `NEW_BODY` and the slug `new-subject`.
     async fn publish(&self, trace: &str, intent: ResolveIntent, replace: bool) -> Result<PathBuf> {
-        let member = session_record(PRIMARY, "2026-07-02T04:51:21+00:00", "2026-07-02T06:08:39+00:00", 42);
         self.stub().reply("new-subject", "The new summary.");
-        let result = process_session_inner(
+        let result = self.publish_as_stubbed(trace, intent, replace).await?;
+        Ok(PathBuf::from(result.note_path.unwrap()))
+    }
+
+    /// Publish this session again with `NEW_BODY` and whatever the stub returns.
+    async fn publish_as_stubbed(&self, trace: &str, intent: ResolveIntent, replace: bool) -> Result<IngestResult> {
+        let member = session_record(PRIMARY, "2026-07-02T04:51:21+00:00", "2026-07-02T06:08:39+00:00", 42);
+        process_session_inner(
             NEW_BODY,
             &[member],
             PRIMARY,
@@ -186,8 +193,7 @@ impl Published {
             &self.config,
             trace,
         )
-        .await?;
-        Ok(PathBuf::from(result.note_path.unwrap()))
+        .await
     }
 
     fn stub(&self) -> StubFabric {
@@ -469,3 +475,5 @@ async fn a_replace_that_cannot_remove_an_extra_still_lands() {
             .contains("The new summary.")
     );
 }
+
+mod refuse;

@@ -35,6 +35,14 @@ pub struct PublishOutcome {
     pub result: IngestResult,
 }
 
+/// How many of `outcomes` failed. The rest are what a run published.
+pub fn count_failed(outcomes: &[PublishOutcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| matches!(o.result.status, IngestStatus::Failed { .. }))
+        .count()
+}
+
 /// A note that landed, and what the watermark must record about it.
 struct Landed {
     primary_id: String,

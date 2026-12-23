@@ -483,3 +483,197 @@ async fn refuse_scratch_creates_no_receipts_db_on_a_host_without_one() {
     })
     .await;
 }
+
+// ---- A stage-2 replay of a trace that is not the session's current one.
+
+const SESSION: &str = "2dda6936-3fb5-47bc-9c88-9306416bdb11";
+const OLD_TRACE: &str = "hv-0ld00000";
+const CURRENT_TRACE: &str = "hv-c0rrent0";
+
+/// A session with one note in the vault, and staged traces that can replay it.
+struct StagedSession {
+    vault: TempDir,
+    staging: TempDir,
+    config: Config,
+}
+
+impl StagedSession {
+    /// Stage each of `traces`; the session's note carries `trace_line`.
+    fn new(traces: &[&str], trace_line: &str) -> Self {
+        let (vault, staging) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut config = Config::default();
+        config.vault.root_path = Some(vault.path().display().to_string());
+        config.staging.enabled = true;
+        config.staging.root = staging.path().to_path_buf();
+        config.fabric.binary = crate::stub_fabric::StubFabric::install(staging.path()).binary();
+        // Absent on purpose: the loaded vocabulary is cached process-wide.
+        config.tags.canonical_path = staging.path().join("no-such-canonical-tags.yml");
+        config.tags.mapping_path = staging.path().join("no-such-tag-mapping.yml").display().to_string();
+
+        let export = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../config/eval/harvest/single-repo-session.json"
+        ))
+        .unwrap();
+        let members = crate::harvest::contract::parse_export(&export).unwrap().export.sessions;
+        assert_eq!(members[0].session_id, SESSION);
+        let meta = serde_yaml::to_string(&crate::harvest::SessionReplayMeta {
+            members,
+            primary_id: SESSION.to_string(),
+            body_truncated: false,
+        })
+        .unwrap();
+        let store = FsArtifactStore::from_config(&config.staging);
+        for trace in traces {
+            let envelope = new_envelope(trace, IngestKind::Session, IngestMethod::Harvest);
+            store.write_envelope(trace, &envelope).unwrap();
+            store.write_body(trace, b"human: hi\nassistant: hello\n").unwrap();
+            store
+                .write_attachment(trace, crate::harvest::SESSION_REPLAY_META_FILE, meta.as_bytes())
+                .unwrap();
+            std::fs::write(staging.path().join(trace).join("distilled.yml"), "the staged one").unwrap();
+        }
+        let session = Self { vault, staging, config };
+        std::fs::create_dir_all(session.vault.path().join("notes")).unwrap();
+        std::fs::write(
+            session.note(),
+            format!("---\ntitle: Mine\nsource: clyde://{SESSION}\ntype: session\ndate: 2026-07-04\n{trace_line}---\n\nOld.\n"),
+        )
+        .unwrap();
+        session
+    }
+
+    fn note(&self) -> PathBuf {
+        self.vault.path().join("notes/mine.md")
+    }
+
+    fn calls(&self) -> usize {
+        crate::stub_fabric::StubFabric::at(&self.config.fabric.binary).calls()
+    }
+
+    /// Every file in the vault and under `trace` in staging, with its bytes.
+    fn files(&self, trace: &str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut dirs = vec![self.vault.path().to_path_buf(), self.staging.path().join(trace)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    async fn replay(&self, opts: ReplayOptions) -> (Result<ReplayReport>, Vec<String>) {
+        let mut skipped = Vec::new();
+        let opts = ReplayOptions { from_stage: 2, ..opts };
+        let report = run(self.config.clone(), opts, |event| {
+            if let ReplayEvent::MatchingItemSkipped(outdated) = event {
+                skipped.push(outdated.trace_id.clone());
+            }
+        })
+        .await;
+        (report, skipped)
+    }
+}
+
+fn one(trace: &str) -> ReplayOptions {
+    ReplayOptions {
+        trace_id: Some(trace.to_string()),
+        ..Default::default()
+    }
+}
+
+fn bulk() -> ReplayOptions {
+    ReplayOptions {
+        since: Some("1d".to_string()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn replaying_an_outdated_trace_changes_nothing() {
+    let home = TempDir::new().unwrap();
+    crate::harvest::with_xdg_data_home(home.path(), || async {
+        let session = StagedSession::new(&[OLD_TRACE], &format!("trace: {CURRENT_TRACE}\n"));
+        let before = session.files(OLD_TRACE);
+
+        // Alone: refused, naming the trace to replay. A dry run says so too.
+        for dry_run in [false, true] {
+            let opts = ReplayOptions {
+                dry_run,
+                ..one(OLD_TRACE)
+            };
+            let err = session.replay(opts).await.0.expect_err("an outdated trace is refused");
+            let outdated = err.downcast_ref::<OutdatedTrace>().expect("typed");
+            assert_eq!(outdated.current.as_deref(), Some(CURRENT_TRACE));
+            assert!(err.to_string().contains(&format!("replay {CURRENT_TRACE}")), "{err:#}");
+        }
+
+        // In bulk: skipped, not failed.
+        let (report, skipped) = session.replay(bulk()).await;
+        let report = report.unwrap();
+        assert_eq!((report.succeeded, report.failed, report.skipped), (0, 0, 1));
+        assert_eq!(skipped, [OLD_TRACE]);
+
+        assert_eq!(session.calls(), 0, "refused before the model call");
+        assert_eq!(session.files(OLD_TRACE), before);
+    })
+    .await;
+}
+
+/// The refusal is only for a trace that did not make the current note: its own
+/// trace, a session with no note left, and `--fork` all still replay.
+#[tokio::test]
+async fn a_bulk_replay_skips_the_outdated_trace_and_replays_the_current_one() {
+    let home = TempDir::new().unwrap();
+    crate::harvest::with_xdg_data_home(home.path(), || async {
+        let session = StagedSession::new(&[OLD_TRACE, CURRENT_TRACE], &format!("trace: {CURRENT_TRACE}\n"));
+
+        let (report, skipped) = session.replay(bulk()).await;
+        let report = report.unwrap();
+        assert_eq!((report.succeeded, report.failed, report.skipped), (1, 0, 1));
+        assert_eq!(skipped, [OLD_TRACE]);
+        assert_eq!(session.calls(), 1);
+        let raw = std::fs::read_to_string(session.note()).unwrap();
+        assert!(raw.contains("The stub distilled this session."), "{raw}");
+        assert!(raw.contains(&format!("trace: {CURRENT_TRACE}")), "{raw}");
+
+        // `--fork` publishes the old trace as a second note.
+        let opts = ReplayOptions {
+            fork: true,
+            ..one(OLD_TRACE)
+        };
+        assert_eq!(session.replay(opts).await.0.unwrap().succeeded, 1);
+        assert_eq!(std::fs::read_to_string(session.note()).unwrap(), raw);
+
+        // With no note left there is nothing to be outdated against.
+        std::fs::remove_dir_all(session.vault.path().join("notes")).unwrap();
+        std::fs::remove_dir_all(session.vault.path().join("inbox")).unwrap();
+        assert_eq!(session.replay(one(OLD_TRACE)).await.0.unwrap().succeeded, 1);
+    })
+    .await;
+}
+
+/// A note without `trace:` cannot be shown to come from the replayed trace, so
+/// it is refused as well.
+#[tokio::test]
+async fn a_replay_refuses_when_the_current_note_records_no_trace() {
+    let home = TempDir::new().unwrap();
+    crate::harvest::with_xdg_data_home(home.path(), || async {
+        let session = StagedSession::new(&[OLD_TRACE], "");
+        let before = session.files(OLD_TRACE);
+
+        let err = session.replay(one(OLD_TRACE)).await.0.expect_err("refused");
+
+        assert_eq!(err.downcast_ref::<OutdatedTrace>().expect("typed").current, None);
+        assert!(err.to_string().contains("records no trace"), "{err:#}");
+        assert_eq!(session.calls(), 0);
+        assert_eq!(session.files(OLD_TRACE), before);
+    })
+    .await;
+}

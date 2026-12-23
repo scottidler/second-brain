@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stub-fabric.sh");
 const BINARY: &str = "stub-fabric";
 const REPLY: &str = "reply.yml";
+const CALLS: &str = "calls";
 const DURING: &str = "during-distill.sh";
 
 /// One installed stub. Its reply is a file beside it, so a test changes what
@@ -53,6 +54,16 @@ impl StubFabric {
     /// Fail every later distill, until the next `reply`.
     pub fn fail(&self) {
         std::fs::remove_file(self.dir.join(REPLY)).unwrap();
+    }
+
+    /// How many times the stub has run.
+    #[allow(dead_code)]
+    pub fn calls(&self) -> usize {
+        let log = self.dir.join(CALLS);
+        if !log.exists() {
+            return 0;
+        }
+        std::fs::read_to_string(log).unwrap().lines().count()
     }
 
     /// Move `from` to `to` while the next distill runs, the way cortex promotes

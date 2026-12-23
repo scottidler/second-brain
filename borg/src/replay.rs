@@ -102,7 +102,49 @@ pub struct ReplayReport {
     pub attempted: usize,
     pub succeeded: usize,
     pub failed: usize,
+    /// Outdated session traces a bulk replay left alone ([`OutdatedTrace`]).
+    /// They count in `attempted`, never in `failed`.
+    pub skipped: usize,
 }
+
+/// A stage-2 replay without `--fork` was asked for a trace that did not produce
+/// the session's current note, so it would overwrite that note with another
+/// transcript. A typed error, so a bulk replay can tell it from a failure.
+#[derive(Debug)]
+pub struct OutdatedTrace {
+    pub trace_id: String,
+    /// The session's current note.
+    pub note: PathBuf,
+    /// The trace that note records. `None` when it has no `trace:`, which
+    /// proves nothing about where it came from.
+    pub current: Option<String>,
+}
+
+impl std::fmt::Display for OutdatedTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            trace_id,
+            note,
+            current,
+        } = self;
+        let note = note.display();
+        match current {
+            Some(current) => write!(
+                f,
+                "trace {trace_id} is outdated: the session's current note came from trace {current} ({note}); \
+                 replay {current}, or pass --fork to publish {trace_id} as a second note"
+            ),
+            None => write!(
+                f,
+                "trace {trace_id} cannot be shown to be current: the session's note records no trace ({note}); \
+                 pass --fork to publish {trace_id} as a second note, or rewrite the note with \
+                 `sb borg harvest --force`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OutdatedTrace {}
 
 #[derive(Debug)]
 pub enum ReplayMode {
@@ -149,6 +191,8 @@ pub enum ReplayEvent {
         trace_id: String,
         error: String,
     },
+    /// A bulk replay left an outdated trace alone.
+    MatchingItemSkipped(OutdatedTrace),
 }
 
 /// Dispatch a replay based on the options provided. Streams progress
@@ -210,6 +254,7 @@ async fn bootstrap_note(
             attempted: 1,
             succeeded: 0,
             failed: 0,
+            skipped: 0,
         });
     }
     let note = capture_note_from_note(note_path)?;
@@ -221,6 +266,7 @@ async fn bootstrap_note(
         attempted: 1,
         succeeded,
         failed,
+        skipped: 0,
     })
 }
 
@@ -457,6 +503,7 @@ async fn replay_trace_top(
         attempted: 1,
         succeeded,
         failed,
+        skipped: 0,
     })
 }
 
@@ -534,6 +581,35 @@ async fn replay_one(
     Ok(emit_result_event(progress, &result.status, &result.title))
 }
 
+/// Fail with [`OutdatedTrace`] unless `trace_id` produced the session's current
+/// note, or the session has none. The watermark describes the current note and a
+/// replay never updates it, so replaying another trace would leave it wrong.
+fn refuse_outdated(config: &Config, trace_id: &str, primary_id: &str) -> Result<()> {
+    let vault_root = config.vault_root()?;
+    let source = format!("clyde://{primary_id}");
+    let Some(note) = crate::harvest::identity::session_notes(&vault_root, &source)?.current else {
+        log::debug!("refuse_outdated: trace={trace_id} source={source} has no current note");
+        return Ok(());
+    };
+    let current = vault::note::parse_note(&vault_root, &note)
+        .with_context(|| format!("read the trace of the session's current note {}", note.display()))?
+        .frontmatter
+        .trace;
+    log::debug!(
+        "refuse_outdated: trace={trace_id} current={current:?} note={}",
+        note.display()
+    );
+    if current.as_deref() == Some(trace_id) {
+        return Ok(());
+    }
+    Err(OutdatedTrace {
+        trace_id: trace_id.to_string(),
+        note,
+        current,
+    }
+    .into())
+}
+
 /// Stage-2 replay for a harvest session trace: re-derive the note from the
 /// staged transcript (`body.txt`) + member records (`members.yml`), without
 /// touching clyde. Produces a STRUCTURALLY equivalent note (same
@@ -564,10 +640,6 @@ async fn replay_session_stage2(
         trace_id: trace_id.to_string(),
         source: format!("clyde session thread ({} transcript bytes)", body.len()),
     });
-    if dry_run {
-        progress(&ReplayEvent::DryRunTrace);
-        return Ok((0, 0));
-    }
     let raw = store
         .read_attachment(trace_id, crate::harvest::SESSION_REPLAY_META_FILE)?
         .ok_or_else(|| {
@@ -579,6 +651,13 @@ async fn replay_session_stage2(
         })?;
     let meta: crate::harvest::SessionReplayMeta =
         serde_yaml::from_slice(&raw).context("parse staged session replay metadata (members.yml)")?;
+    if !fork {
+        refuse_outdated(config, trace_id, &meta.primary_id)?;
+    }
+    if dry_run {
+        progress(&ReplayEvent::DryRunTrace);
+        return Ok((0, 0));
+    }
 
     // A replay rewrites the session's current note in place (`replace`). With
     // `--fork`, `ResolveIntent::Replay` resolves the note this trace produced
@@ -636,12 +715,14 @@ async fn replay_matching(
             attempted: 0,
             succeeded: 0,
             failed: 0,
+            skipped: 0,
         });
     }
     progress(&ReplayEvent::MatchingHeader { count: matches.len() });
     let mut attempted = 0usize;
     let mut succeeded_total = 0usize;
     let mut failed_total = 0usize;
+    let mut skipped = 0usize;
     for trace_id in &matches {
         attempted += 1;
         match replay_one(config, trace_id, opts.from_stage, opts.dry_run, opts.fork, progress).await {
@@ -649,13 +730,20 @@ async fn replay_matching(
                 succeeded_total += s;
                 failed_total += f;
             }
-            Err(e) => {
-                progress(&ReplayEvent::MatchingItemError {
-                    trace_id: trace_id.clone(),
-                    error: format!("{e:#}"),
-                });
-                failed_total += 1;
-            }
+            Err(e) => match e.downcast::<OutdatedTrace>() {
+                Ok(outdated) => {
+                    log::info!("replay: skipped: {outdated}");
+                    progress(&ReplayEvent::MatchingItemSkipped(outdated));
+                    skipped += 1;
+                }
+                Err(e) => {
+                    progress(&ReplayEvent::MatchingItemError {
+                        trace_id: trace_id.clone(),
+                        error: format!("{e:#}"),
+                    });
+                    failed_total += 1;
+                }
+            },
         }
     }
     Ok(ReplayReport {
@@ -664,6 +752,7 @@ async fn replay_matching(
         attempted,
         succeeded: succeeded_total,
         failed: failed_total,
+        skipped,
     })
 }
 

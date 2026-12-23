@@ -129,7 +129,7 @@ pub(super) fn print_harvest_report(report: &borg::harvest::HarvestReport) {
         return;
     }
 
-    println!("Published {} thread(s):", report.outcomes.len());
+    println!("{}", render_published_header(&report.outcomes));
     for o in &report.outcomes {
         match &o.result.status {
             IngestStatus::Completed => {
@@ -155,6 +155,12 @@ pub(super) fn print_harvest_report(report: &borg::harvest::HarvestReport) {
         report.parse_rejections.len(),
         report.plan.new_cursor
     );
+}
+
+/// A live harvest's header: failures are counted apart from what published.
+pub(super) fn render_published_header(outcomes: &[borg::harvest::publish::PublishOutcome]) -> String {
+    let failed = borg::harvest::publish::count_failed(outcomes);
+    format!("Published {} thread(s), {failed} failed:", outcomes.len() - failed)
 }
 
 /// Render a `sb borg dedupe-sessions` outcome. Dry-run and apply share the
@@ -261,6 +267,9 @@ pub(super) fn print_replay_event(event: &borg::replay::ReplayEvent) {
         }
         ReplayEvent::MatchingItemError { trace_id, error } => {
             println!("  trace {trace_id}: {error}");
+        }
+        ReplayEvent::MatchingItemSkipped(outdated) => {
+            println!("  skipped: {outdated}");
         }
     }
 }

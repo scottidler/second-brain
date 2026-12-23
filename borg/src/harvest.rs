@@ -643,9 +643,10 @@ pub async fn run_with<R: ExportReader>(
     let state = apply_plan_to_state(state, &plan);
     state.save(state_path)?;
 
+    let failed = publish::count_failed(&outcomes);
     log::info!(
-        "harvest::run: published {} thread(s), {} rejected, {} unparseable, cursor -> {}",
-        outcomes.len(),
+        "harvest::run: published {} thread(s), {failed} failed, {} rejected, {} unparseable, cursor -> {}",
+        outcomes.len() - failed,
         plan.rejections.len(),
         parse_rejections.len(),
         plan.new_cursor

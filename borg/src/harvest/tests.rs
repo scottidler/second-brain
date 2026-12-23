@@ -800,18 +800,28 @@ impl LiveRun {
 
     /// Harvest [`SINGLE`] with `n_msgs` messages, distilled under `slug`.
     async fn harvest(&self, slug: &str, n_msgs: i64, args: RunArgs) -> HarvestReport {
-        crate::stub_fabric::StubFabric::at(&self.config.fabric.binary).reply(slug, &format!("Summary of {slug}"));
-        let mut export = load(SINGLE);
-        export.sessions[0].n_msgs = n_msgs;
-        let reader = FakeReader::new(export).with_body(SINGLE_ID, msg(&format!("{n_msgs} messages")));
-        let report = run_with(&reader, &self.config, &self.state_path(), args).await.unwrap();
-        assert_eq!(report.outcomes.len(), 1);
+        self.stub().reply(slug, &format!("Summary of {slug}"));
+        let report = self.harvest_as_stubbed(n_msgs, args).await;
         let result = &report.outcomes[0].result;
         assert!(
             matches!(result.status, crate::types::IngestStatus::Completed),
             "{result:?}"
         );
         report
+    }
+
+    /// Harvest [`SINGLE`] with whatever the stub returns.
+    async fn harvest_as_stubbed(&self, n_msgs: i64, args: RunArgs) -> HarvestReport {
+        let mut export = load(SINGLE);
+        export.sessions[0].n_msgs = n_msgs;
+        let reader = FakeReader::new(export).with_body(SINGLE_ID, msg(&format!("{n_msgs} messages")));
+        let report = run_with(&reader, &self.config, &self.state_path(), args).await.unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        report
+    }
+
+    fn stub(&self) -> crate::stub_fabric::StubFabric {
+        crate::stub_fabric::StubFabric::at(&self.config.fabric.binary)
     }
 
     fn note_of(report: &HarvestReport) -> std::path::PathBuf {
@@ -891,6 +901,38 @@ async fn a_resumed_session_that_grew_is_a_follow_up_and_keeps_its_first_note() {
         assert_ne!(LiveRun::note_of(&report), first);
         assert_eq!(std::fs::read(&first).unwrap(), before, "the first note is untouched");
         assert_eq!(live.notes_in_inbox(), 2);
+    })
+    .await;
+}
+
+/// The refusal's stage reaches the receipt through the whole publish path, and
+/// the state still describes the note the session has.
+#[tokio::test]
+async fn a_degraded_distill_never_overwrites_a_note_in_a_forced_harvest() {
+    let data_home = TempDir::new().unwrap();
+    with_xdg_data_home(data_home.path(), || async {
+        let live = LiveRun::new();
+        let first = live.harvest("first-slug", 70, RunArgs::default()).await;
+        let note = LiveRun::note_of(&first);
+        let entry = || {
+            let state = WatermarkState::load(&live.state_path()).unwrap();
+            state.published.get(SINGLE_ID).cloned().unwrap()
+        };
+        let before = (std::fs::read(&note).unwrap(), entry());
+
+        live.stub().fail();
+        let report = live.harvest_as_stubbed(90, forced()).await;
+
+        assert!(report.plan.threads[0].replace);
+        assert_eq!(publish::count_failed(&report.outcomes), 1);
+        let conn = receipts::open_default().unwrap();
+        let row = receipts::get(&conn, &report.outcomes[0].trace_id).unwrap().unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.failure_stage.as_deref(), Some("quality-blocked"));
+        assert!(row.failure_reason.unwrap().contains("degraded"));
+        assert_eq!(std::fs::read(&note).unwrap(), before.0);
+        assert_eq!(entry(), before.1);
+        assert_eq!(live.notes_in_inbox(), 1);
     })
     .await;
 }
