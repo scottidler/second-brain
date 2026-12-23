@@ -9,6 +9,7 @@ use crate::harvest::watermark::WatermarkState;
 use crate::harvest::{HarvestOpts, plan_harvest};
 use crate::receipts;
 use crate::stages::artifact::{ArtifactStore, FsArtifactStore};
+use crate::stub_fabric::StubFabric;
 
 // Env-var mutation isn't safe under parallel tests (rust.md "Platform path
 // testing"): serialize every test that points XDG_DATA_HOME at a tempdir. The
@@ -99,7 +100,7 @@ fn test_config(vault_root: &std::path::Path, staging_root: &std::path::Path) -> 
     config.vault.root_path = Some(vault_root.to_string_lossy().to_string());
     config.staging.enabled = true;
     config.staging.root = staging_root.to_path_buf();
-    config.fabric.binary = "borg-test-fabric-binary-does-not-exist".to_string();
+    config.fabric.binary = StubFabric::install(staging_root).binary();
     // See the identical comment in `pipeline::session::tests::test_config`:
     // `finalize_tags` caches the loaded canonical vocabulary process-wide on
     // first success, so this must NOT resolve to the real
@@ -227,7 +228,7 @@ async fn publish_plan_publishes_and_rerun_is_idempotent() {
     // re-derives the note from the staged transcript + members WITHOUT
     // touching clyde. Structurally equivalent: the trace re-publishes
     // successfully (same source:/trace:, valid Distilled) - byte identity is
-    // not asserted over an (here degraded) distill pass.
+    // not asserted over a distill pass.
     let trace_id = outcomes[0].trace_id.clone();
     let store = FsArtifactStore::from_config(&config.staging);
     assert!(

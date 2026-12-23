@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used)]
 
+pub mod fabric;
+
 use std::collections::BTreeMap;
 
 use tempfile::TempDir;
@@ -118,17 +120,16 @@ impl ExportReader for FakeReader {
     }
 }
 
-/// `fabric.binary` names a guaranteed-absent binary so the distill degrades
-/// gracefully (no LLM in tests) and the note filename falls back to the
-/// title-slug - which is what lets these guards inject a different slug. The
-/// canonical/mapping paths are likewise guaranteed-absent so the process-wide
-/// tag cache is never poisoned with this machine's real catalogue.
+/// `fabric.binary` is a [`fabric::StubFabric`] installed in `staging_root`, so
+/// the session distill succeeds with no model call and a guard can inject a
+/// different slug. The canonical/mapping paths are guaranteed-absent so the
+/// process-wide tag cache is never poisoned with this machine's real catalogue.
 pub fn test_config(vault_root: &std::path::Path, staging_root: &std::path::Path) -> Config {
     let mut config = Config::default();
     config.vault.root_path = Some(vault_root.to_string_lossy().to_string());
     config.staging.enabled = true;
     config.staging.root = staging_root.to_path_buf();
-    config.fabric.binary = "borg-test-fabric-binary-does-not-exist".to_string();
+    config.fabric.binary = fabric::StubFabric::install(staging_root).binary();
     config.tags.canonical_path = staging_root.join("no-such-canonical-tags.yml");
     config.tags.mapping_path = staging_root.join("no-such-tag-mapping.yml").display().to_string();
     config

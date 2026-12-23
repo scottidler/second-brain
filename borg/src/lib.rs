@@ -60,6 +60,9 @@ pub mod stages;
 pub mod startup;
 #[cfg(test)]
 pub(crate) mod stub;
+#[cfg(test)]
+#[path = "../tests/common/fabric.rs"]
+pub(crate) mod stub_fabric;
 pub mod telegram;
 pub mod thread;
 pub mod trace;

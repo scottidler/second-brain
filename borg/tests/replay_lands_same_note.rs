@@ -15,8 +15,6 @@
 
 mod common;
 
-use borg::harvest::SESSION_REPLAY_META_FILE;
-use borg::stages::artifact::{ArtifactStore, FsArtifactStore};
 use tempfile::TempDir;
 
 /// Every `.md` file under `root`, recursively.
@@ -48,24 +46,15 @@ async fn replaying_a_trace_lands_on_the_note_it_already_produced() {
     assert_eq!(landed.len(), 1, "the harvest run lands exactly one note: {landed:?}");
     let original = landed[0].clone();
 
-    // Inject a DIFFERENT slug for the replay: the staged member title is what
-    // the (fabric-less, degraded) distill falls back to for the filename stem,
-    // so rewriting it here reproduces exactly what the model did 15 times to
-    // `hv-e5d240` - emit a different slug for the same input.
-    let store = FsArtifactStore::from_config(&published.config.staging);
-    let raw = store
-        .read_attachment(&published.trace_id, SESSION_REPLAY_META_FILE)
-        .unwrap()
-        .expect("publish stages members.yml");
-    let yaml = String::from_utf8(raw).unwrap();
-    let mutated = yaml.replace(
-        &format!("session {} work", published.primary_id),
-        "a wholly different subject line",
+    // Inject a DIFFERENT slug for the replay, exactly what the model did 15
+    // times to `hv-e5d240`: emit a different slug for the same input.
+    assert_ne!(
+        original.file_stem().and_then(|s| s.to_str()),
+        Some("a-wholly-different-subject-line"),
+        "the injected slug must actually differ"
     );
-    assert_ne!(yaml, mutated, "the injected title must actually differ");
-    store
-        .write_attachment(&published.trace_id, SESSION_REPLAY_META_FILE, mutated.as_bytes())
-        .unwrap();
+    common::fabric::StubFabric::at(&published.config.fabric.binary)
+        .reply("a-wholly-different-subject-line", "The replay distilled this.");
 
     let report = borg::replay::run(
         published.config,
@@ -94,6 +83,10 @@ async fn replaying_a_trace_lands_on_the_note_it_already_produced() {
     );
 
     let text = std::fs::read_to_string(&original).unwrap();
+    assert!(
+        text.contains("The replay distilled this."),
+        "the replay must have rewritten the note from a working distill: {text}"
+    );
     let (yaml, _body) = vault::frontmatter::split_raw(&text).unwrap();
     let fm: serde_yaml::Mapping = serde_yaml::from_str(yaml).unwrap();
     assert_eq!(

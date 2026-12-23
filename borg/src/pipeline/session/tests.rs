@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::config::Config;
+use crate::stub_fabric::StubFabric;
 use tempfile::TempDir;
 
 /// Point `XDG_DATA_HOME` at a throwaway directory for the duration of a test,
@@ -141,15 +142,15 @@ fn render_member_details_lists_every_member() {
 
 /// Build a minimal `Config` rooted at temp directories so the note lands
 /// under a throwaway inbox and staging tree - no real vault/XDG state is
-/// touched. `fabric.binary` names a binary guaranteed absent so distillation
-/// gracefully falls back (degraded) rather than hanging on a real subprocess,
-/// matching every other `distill_for_publish_*` handler's test posture.
+/// touched. `fabric.binary` is a [`StubFabric`] installed in `staging_root`, so
+/// the distill succeeds with no model call. A test of the fallback points it at
+/// a missing binary instead.
 fn test_config(vault_root: &std::path::Path, staging_root: &std::path::Path) -> Config {
     let mut config = Config::default();
     config.vault.root_path = Some(vault_root.to_string_lossy().to_string());
     config.staging.enabled = true;
     config.staging.root = staging_root.to_path_buf();
-    config.fabric.binary = "borg-test-fabric-binary-does-not-exist".to_string();
+    config.fabric.binary = StubFabric::install(staging_root).binary();
     // `finalize_tags` caches the loaded canonical vocabulary in a process-wide
     // (not per-config) slot on first success - pointing at the REAL default
     // `~/.config/sb/canonical-tags.yml` would, on a machine that has one,
@@ -163,8 +164,69 @@ fn test_config(vault_root: &std::path::Path, staging_root: &std::path::Path) -> 
     config
 }
 
-/// End-to-end: fixture members -> distill (graceful fallback, no real
-/// fabric) -> a rendered `inbox/` note carrying both `trace:` and
+/// The harness distills for real: no fallback is recorded in staging, and the
+/// stub's slug and summary reach the note.
+#[tokio::test]
+async fn stub_fabric_distills_without_a_fallback() {
+    let _sandbox = XdgSandbox::new().await;
+    let vault_dir = TempDir::new().unwrap();
+    let staging_dir = TempDir::new().unwrap();
+    let config = test_config(vault_dir.path(), staging_dir.path());
+
+    let result = publish_session(
+        &config,
+        "Review CI Workflow",
+        "8d6b6ef3",
+        "hv-57ab0001",
+        ResolveIntent::NewNote,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let staged = std::fs::read_to_string(staging_dir.path().join("hv-57ab0001/distilled.yml")).unwrap();
+    assert!(staged.contains("fallback-reason: null"), "{staged}");
+    let path = std::path::PathBuf::from(result.note_path.unwrap());
+    assert_eq!(path.file_stem().unwrap(), "review-ci-workflow");
+    let note = std::fs::read_to_string(&path).unwrap();
+    assert!(note.contains("Summary of Review CI Workflow"), "{note}");
+}
+
+#[tokio::test]
+async fn a_failing_stub_fabric_degrades_the_distill() {
+    let _sandbox = XdgSandbox::new().await;
+    let vault_dir = TempDir::new().unwrap();
+    let staging_dir = TempDir::new().unwrap();
+    let config = test_config(vault_dir.path(), staging_dir.path());
+    StubFabric::at(&config.fabric.binary).fail();
+
+    process_session_inner(
+        "human: hi\nassistant: hello\n",
+        &[session_record(
+            "8d6b6ef3",
+            "2026-07-02T04:51:21+00:00",
+            "2026-07-02T06:08:39+00:00",
+            42,
+        )],
+        "8d6b6ef3",
+        false,
+        vec![],
+        IngestMethod::Harvest,
+        false,
+        ResolveIntent::NewNote,
+        None,
+        false,
+        &config,
+        "hv-57ab0002",
+    )
+    .await
+    .unwrap();
+
+    let staged = std::fs::read_to_string(staging_dir.path().join("hv-57ab0002/distilled.yml")).unwrap();
+    assert!(staged.contains("fallback-reason: fabric-error"), "{staged}");
+}
+
+/// End-to-end: fixture members -> distill (stub fabric) -> a rendered `inbox/` note carrying both `trace:` and
 /// `source: clyde://<primary-id>`.
 #[tokio::test]
 async fn process_session_inner_publishes_note_with_trace_and_source() {
@@ -204,7 +266,7 @@ async fn process_session_inner_publishes_note_with_trace_and_source() {
         "harvest-test-trace",
     )
     .await
-    .expect("process_session_inner should succeed even on distill fallback");
+    .expect("process_session_inner should succeed");
 
     assert!(matches!(result.status, IngestStatus::Completed));
     let note_path = result.note_path.expect("note_path set on success");
@@ -427,7 +489,8 @@ async fn process_session_inner_names_file_from_title_slug_on_distiller_fallback(
     let _sandbox = XdgSandbox::new().await;
     let vault_dir = TempDir::new().unwrap();
     let staging_dir = TempDir::new().unwrap();
-    let config = test_config(vault_dir.path(), staging_dir.path());
+    let mut config = test_config(vault_dir.path(), staging_dir.path());
+    config.fabric.binary = "borg-test-fabric-binary-does-not-exist".to_string();
 
     // session_record sets title = "session <id> work"; sanitize -> that kebab.
     let members = vec![session_record(
@@ -505,11 +568,10 @@ async fn process_session_inner_fails_loudly_when_primary_id_missing() {
 
 const REPLACE_BODY: &str = "human: migrate ci.yml to the reusable workflow\nassistant: here is the plan\n";
 
-/// One session publish through the real handler. `title` drives the distiller
-/// FALLBACK slug (no real fabric in tests, so the distill degrades and the
-/// filename comes from the title-slug) - which is how these tests inject a
-/// DIFFERENT slug for the same trace, exactly the condition that forked 15
-/// notes out of `hv-e5d240` in the live vault.
+/// One session publish through the real handler. The stub distiller returns
+/// `title` as its slug, which is how these tests inject a DIFFERENT slug for the
+/// same trace, exactly the condition that forked 15 notes out of `hv-e5d240` in
+/// the live vault.
 async fn publish_session(
     config: &Config,
     title: &str,
@@ -538,6 +600,7 @@ async fn publish_session_with_follows(
 ) -> Result<IngestResult> {
     let mut member = session_record(primary_id, "2026-07-02T04:51:21+00:00", "2026-07-02T06:08:39+00:00", 42);
     member.title = Some(title.to_string());
+    StubFabric::at(&config.fabric.binary).reply(title, &format!("Summary of {title}"));
     process_session_inner(
         REPLACE_BODY,
         &[member],
@@ -692,7 +755,7 @@ async fn session_replace_merges_prior_tags_into_the_published_note() {
 /// path each time" AND "Filename unchanged when the model emits a different
 /// slug; `slug:` equals the filename stem afterwards."
 ///
-/// Each replay is handed a DIFFERENT title, so the fallback slug differs on
+/// Each replay is handed a DIFFERENT title, so the distilled slug differs on
 /// every pass. Before this phase that produced three files (the live vault's
 /// `hv-e5d240` has 15 for exactly this reason).
 #[tokio::test]
@@ -1262,7 +1325,7 @@ async fn follows_survives_a_replace() {
         Some(prior_stem.as_str())
     );
 
-    // Replay the follow-up note itself - a DIFFERENT fallback slug each time
+    // Replay the follow-up note itself - a DIFFERENT slug each time
     // (mirrors `replaying_one_trace_three_times_lands_exactly_one_note_at_one_path`),
     // and critically `follows_prior: None` (exactly what `replay.rs` passes).
     for title in ["Some Other Follow-up Title", "Yet Another Title"] {
