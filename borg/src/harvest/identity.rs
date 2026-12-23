@@ -104,6 +104,25 @@ struct VaultIndex {
 /// vs. per-test tempdirs) never share state.
 static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, VaultIndex>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Every vault note whose `source:` is `source`, from a fresh scan.
+fn scan_source(vault_root: &Path, source: &str) -> Result<Vec<note::Note>> {
+    let mut notes = note::scan_vault(vault_root, &ScanConfig::default())
+        .with_context(|| format!("harvest::identity: scan_vault {}", vault_root.display()))?;
+    notes.retain(|n| n.frontmatter.source.as_deref() == Some(source));
+    Ok(notes)
+}
+
+/// The newest `date:` among the notes for `source`: the day the note a replace
+/// is about to retire was published. `None` when the session has no dated note.
+pub fn latest_note_date(vault_root: &Path, source: &str) -> Result<Option<String>> {
+    let date = scan_source(vault_root, source)?
+        .into_iter()
+        .filter_map(|n| n.frontmatter.date)
+        .max();
+    log::debug!("harvest::identity::latest_note_date: source={source} date={date:?}");
+    Ok(date)
+}
+
 /// Remove every vault note whose `source:` is `source`, except `keep`.
 ///
 /// A forced re-harvest or a session replay publishes a fresh note under a new
@@ -112,12 +131,9 @@ static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, VaultIndex>>> = LazyLock::ne
 /// trusting the memoized index: it only adds paths, so it can name a file
 /// cortex already moved.
 pub fn retire_other_notes(vault_root: &Path, source: &str, keep: &Path) -> Result<Vec<PathBuf>> {
-    let notes = note::scan_vault(vault_root, &ScanConfig::default())
-        .with_context(|| format!("harvest::identity: scan_vault {}", vault_root.display()))?;
     let keep = canonical_or(keep);
-    let stale: Vec<PathBuf> = notes
+    let stale: Vec<PathBuf> = scan_source(vault_root, source)?
         .iter()
-        .filter(|n| n.frontmatter.source.as_deref() == Some(source))
         .map(|n| vault_root.join(&n.path))
         .filter(|p| canonical_or(p) != keep)
         .collect();

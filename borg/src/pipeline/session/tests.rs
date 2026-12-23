@@ -1294,77 +1294,6 @@ async fn follows_survives_a_replace() {
     );
 }
 
-/// A publish that retires the session's older notes must not link to one of
-/// them: `--force` (a fresh prior entry) and a stage-2 replay (a `follows:`
-/// carried off the replaced note) both land without the key and the body line.
-/// `--fork` keeps the older note, so it keeps the link.
-#[tokio::test]
-async fn a_replace_that_retires_the_older_notes_writes_no_follows_link() {
-    let fork_trace = "hv-f0110w05";
-    for (name, retire_prior) in [("fork", false), ("replace", true)] {
-        let _sandbox = XdgSandbox::new().await;
-        let vault_dir = TempDir::new().unwrap();
-        let staging_dir = TempDir::new().unwrap();
-        let config = test_config(vault_dir.path(), staging_dir.path());
-        let first = publish_session(
-            &config,
-            "Review CI Workflow",
-            "8d6b6ef3",
-            "hv-pr10r004",
-            ResolveIntent::NewNote,
-            false,
-        )
-        .await
-        .unwrap();
-        let prior_entry = watermark::PublishedEntry {
-            note_path: first.note_path.unwrap(),
-            n_msgs: 42,
-            body_hash: watermark::body_hash(REPLACE_BODY),
-            trace: Some("hv-pr10r004".to_string()),
-        };
-        let forced = publish_session_with_follows(
-            &config,
-            "Follow-up: more CI work",
-            "8d6b6ef3",
-            fork_trace,
-            ResolveIntent::FollowUp,
-            false,
-            Some(prior_entry),
-            retire_prior,
-        )
-        .await
-        .unwrap();
-        let forced_path = std::path::PathBuf::from(forced.note_path.unwrap());
-        assert_eq!(has_follows(&forced_path), (!retire_prior, !retire_prior), "{name}");
-
-        // On the fork arm this replays a note that carries `follows:` and
-        // retires the note it names.
-        publish_session_with_follows(
-            &config,
-            "Follow-up: more CI work",
-            "8d6b6ef3",
-            fork_trace,
-            ResolveIntent::Replay,
-            true,
-            None,
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(all_notes(vault_dir.path()), vec![forced_path.clone()], "{name}");
-        assert_eq!(has_follows(&forced_path), (false, false), "{name}: replay");
-    }
-}
-
-/// Whether a note carries the `follows:` key and the `**Follows:**` body line.
-fn has_follows(path: &std::path::Path) -> (bool, bool) {
-    let raw = std::fs::read_to_string(path).unwrap();
-    (
-        frontmatter_of(path).get("follows").is_some(),
-        raw.contains("**Follows:**"),
-    )
-}
-
 /// Cross-cutting acceptance: the borg-owned key policy is DERIVED from the
 /// writer. `markdown::tests::render_note_keys_matches_the_writer` pins
 /// `RENDER_NOTE_KEYS` to what `render_note` actually emits; this pins the
@@ -1450,3 +1379,5 @@ fn session_preserve_read_failure_aborts_the_replace() {
     std::fs::write(&unparseable, "---\ntitle: [unterminated\n---\nBody.\n").expect("write");
     assert!(read_prior_frontmatter(&unparseable).is_err());
 }
+
+mod replace;

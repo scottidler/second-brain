@@ -129,6 +129,10 @@ const DISTILLER_OWNED_KEYS: &[&str] = &[
 /// from the drop-list when merging a prior note.
 const STATUS_KEY: &str = "status";
 
+/// `date:` frontmatter key: the day the session was first published as a note.
+/// Kept on a replace, like [`STATUS_KEY`].
+const DATE_KEY: &str = "date";
+
 /// `follows:` frontmatter key (design doc: Data Model). Holds a bare
 /// filename STEM, no extension, no directory - the same convention
 /// `superseded-by:` already uses (`cortex::association::tombstone_content`).
@@ -179,6 +183,9 @@ struct PriorFrontmatter {
     /// stem already survives a cortex move by construction (see
     /// [`FOLLOWS_KEY`]).
     follows: Option<String>,
+    /// The prior `date:` value: a replace keeps the day the note was first
+    /// published, the same as a URL reingest.
+    date: Option<String>,
     /// Non-borg-owned keys, verbatim.
     carried: BTreeMap<String, serde_yaml::Value>,
 }
@@ -202,6 +209,7 @@ fn read_prior_frontmatter(path: &Path) -> Result<PriorFrontmatter> {
             status: None,
             tags: None,
             follows: None,
+            date: None,
             carried: BTreeMap::new(),
         });
     };
@@ -212,6 +220,7 @@ fn read_prior_frontmatter(path: &Path) -> Result<PriorFrontmatter> {
     let mut status = None;
     let mut tags = None;
     let mut follows = None;
+    let mut date = None;
     let mut carried = BTreeMap::new();
     for (key, value) in map {
         let Some(key) = key.as_str() else {
@@ -243,6 +252,10 @@ fn read_prior_frontmatter(path: &Path) -> Result<PriorFrontmatter> {
             follows = value.as_str().map(str::to_string);
             continue;
         }
+        if key == DATE_KEY {
+            date = value.as_str().map(str::to_string);
+            continue;
+        }
         if owned.contains(key) {
             continue;
         }
@@ -259,6 +272,7 @@ fn read_prior_frontmatter(path: &Path) -> Result<PriorFrontmatter> {
         status,
         tags,
         follows,
+        date,
         carried,
     })
 }
@@ -610,6 +624,15 @@ pub(crate) async fn process_session_inner(
         }
     };
 
+    // A replace keeps the day the session was first noted: `date:` is what the
+    // daily and weekly digests select on, so stamping today would move every
+    // re-harvested session into tomorrow's digest. `ingested:` records the rerun.
+    let original_date = if retire_prior {
+        identity::latest_note_date(&vault_root, &source_url).context("read the date of the note being replaced")?
+    } else {
+        None
+    };
+
     // `slug:` names the file it actually lives in - on a replace that is the
     // RESOLVED stem, not the slug this distill pass produced (design doc: Data
     // Model, "`slug:` ... is set to the RESOLVED filename stem on a replace,
@@ -643,8 +666,10 @@ pub(crate) async fn process_session_inner(
         .as_ref()
         .filter(|_| !retire_prior)
         .and_then(|prior| resolve_follows_stem(&vault_root, trace_id, &source_url, prior));
+    let mut replaced_date: Option<String> = None;
     if let Some(resolved) = &prior_note {
         let prior = read_prior_frontmatter(resolved)?;
+        replaced_date = prior.date;
         if let Some(prior_status) = prior.status {
             // Carried as a raw value rather than through `NoteContent.status`
             // so an off-schema operator value survives verbatim. It renders in
@@ -717,7 +742,10 @@ pub(crate) async fn process_session_inner(
         status,
     };
 
-    let rendered = markdown::render_note(&note, &config.frontmatter);
+    let mut rendered = markdown::render_note(&note, &config.frontmatter);
+    if let Some(date) = original_date.or(replaced_date) {
+        rendered = atomic::apply_original_date(&rendered, &date);
+    }
 
     vault::note::write_atomic(&note_path, rendered.as_bytes()).context("Failed to write session note to vault")?;
 
