@@ -279,7 +279,8 @@ pub fn render_note(note: &NoteContent, frontmatter_config: &FrontmatterConfig) -
     // `distillers::render` (distilled flag, extractor id, per-kind
     // `cortex-*` keys). Sorted alphabetically for stable diffs.
     for (key, value) in &note.frontmatter_additions {
-        fm.push_str(&format!("{key}: {}\n", serialize_yaml_value(value)));
+        // A key carried off a user's note may need quoting (`"review: scope"`).
+        fm.push_str(&format!("{}: {}\n", yaml_scalar(key), serialize_yaml_value(value)));
     }
 
     fm.push_str("---\n\n");

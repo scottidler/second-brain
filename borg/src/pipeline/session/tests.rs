@@ -916,8 +916,8 @@ async fn a_follow_up_publishes_a_second_distinct_note() {
 
 /// `--force --fork`: a re-harvest produces a second, distinct note.
 ///
-/// This is the dangerous one: `classify_reappearance` returns `FollowUp` on
-/// `--force` BEFORE consulting the body hash, so an unchanged `--force`
+/// This is the dangerous one: `classify_reappearance` returns `FollowUp` on a
+/// forced run BEFORE consulting the body hash, so an unchanged `--force --fork`
 /// re-harvest presents the same `source:` AND the same `harvest-body-hash:` as
 /// the landed note - every term of the confirmation guard matches. Only the
 /// intent gate keeps it from overwriting.
@@ -940,7 +940,7 @@ async fn a_force_reharvest_of_an_unchanged_session_still_forks_a_new_note() {
     let first_path = std::path::PathBuf::from(first.note_path.unwrap());
 
     // Identical body (same hash), identical source, identical title/slug -
-    // only the trace differs, exactly as a `--force` re-harvest presents.
+    // only the trace differs, exactly as a `--force --fork` re-harvest presents.
     let forced = publish_session(
         &config,
         "Review CI Workflow",
@@ -954,7 +954,7 @@ async fn a_force_reharvest_of_an_unchanged_session_still_forks_a_new_note() {
 
     assert_ne!(
         first_path, forced_path,
-        "--force must fork, never overwrite: the prior note stays as published"
+        "--force --fork never overwrites: the prior note stays as published"
     );
     assert_eq!(all_notes(vault_dir.path()).len(), 2);
 }
@@ -1190,15 +1190,14 @@ async fn an_unresolvable_prior_note_omits_follows_and_never_blocks_the_publish()
     );
 }
 
-/// Acceptance ("confirm ... that `follows:` survives a replace"):
-/// replaying a follow-up note re-emits BOTH the frontmatter key and the body
+/// `replay --fork` of a follow-up note re-emits BOTH the frontmatter key and the body
 /// wikilink, even though the replay itself carries no `follows_prior` (a
 /// stage-2 replay has no `ThreadDecision` to derive one from - see
 /// `replay.rs`). The value must be carried forward off the note being
 /// replaced, per the Data Model rule that the frontmatter key is the DURABLE
 /// carrier and the body link is re-derived from it on every render.
 #[tokio::test]
-async fn follows_survives_a_replace() {
+async fn follows_survives_a_replay_with_fork() {
     let _sandbox = XdgSandbox::new().await;
     let vault_dir = TempDir::new().unwrap();
     let staging_dir = TempDir::new().unwrap();
@@ -1263,7 +1262,7 @@ async fn follows_survives_a_replace() {
     assert_eq!(
         fm.get("follows").and_then(|v| v.as_str()),
         Some(prior_stem.as_str()),
-        "follows: must survive a replay that carries no fresh follows_prior: {fm:?}"
+        "follows: must survive a --fork replay that carries no fresh follows_prior: {fm:?}"
     );
     let body = std::fs::read_to_string(&follow_up_path).unwrap();
     assert!(

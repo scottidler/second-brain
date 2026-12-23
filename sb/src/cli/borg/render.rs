@@ -234,6 +234,25 @@ pub(super) fn print_dedupe_report(r: &borg::dedupe::DedupeReport) {
     }
 }
 
+/// A bulk replay ends with its totals; a single one has already said it all.
+pub(super) fn print_replay_report(report: &borg::replay::ReplayReport) {
+    if let Some(totals) = render_replay_totals(report) {
+        println!("{totals}");
+    }
+}
+
+pub(super) fn render_replay_totals(report: &borg::replay::ReplayReport) -> Option<String> {
+    let borg::replay::ReplayMode::Matching { count: 1.. } = report.mode else {
+        return None;
+    };
+    (!report.dry_run).then(|| {
+        format!(
+            "replay: {} replayed, {} skipped, {} failed",
+            report.succeeded, report.skipped, report.failed
+        )
+    })
+}
+
 pub(super) fn print_replay_event(event: &borg::replay::ReplayEvent) {
     use borg::replay::ReplayEvent;
     match event {

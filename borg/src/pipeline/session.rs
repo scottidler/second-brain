@@ -462,6 +462,19 @@ fn refuse_degraded(
     }
 }
 
+/// Best effort: a note without its staged distillation is still a note.
+fn stage_distilled(staging: &StagingConfig, trace_id: &str, distilled: &Distilled) {
+    if let Err(e) = crate::stages::distill::write_distilled_yml(staging, trace_id, distilled) {
+        log::warn!("[{trace_id}] process_session_inner: persist distilled.yml failed: {e:#}");
+    }
+}
+
+/// Whether `path` is under `dir`, symlinks and relative paths resolved.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(path).starts_with(real(dir))
+}
+
 /// Remove a session's other notes after a replace landed (through `rkvr`,
 /// recoverable). The note is already written, so a failure is logged rather
 /// than reported as a failed publish. An extra cortex already moved is skipped.
@@ -613,6 +626,12 @@ pub(crate) async fn process_session_inner(
         session_config,
     )
     .await;
+    // Staged at once, so a hard timeout further on cannot lose the model's work.
+    // A replace or a replay waits until the note it overwrites is saved.
+    let protects_note = replace || intent == ResolveIntent::Replay;
+    if !protects_note {
+        stage_distilled(&config.staging, trace_id, &distilled);
+    }
 
     // `title` is present-null in the contract; a null OR empty title falls back
     // to `Session <id>` (the null case is new in harvest-completion;
@@ -709,16 +728,27 @@ pub(crate) async fn process_session_inner(
     }
 
     let _write_guard = NOTE_WRITE_LOCK.lock().await;
-    let SessionNotes {
-        current: target,
-        extras,
-    } = if replace {
-        identity::session_notes(&vault_root, &source_url).context("find the session's current note")?
-    } else {
-        SessionNotes {
-            current: prior_note,
-            extras: Vec::new(),
+    let (target, extras) = if replace {
+        let recorded_trace = follows_prior.as_ref().and_then(|entry| entry.trace.as_deref());
+        let notes = identity::session_notes(&vault_root, &source_url, recorded_trace)
+            .context("find the session's current note")?;
+        if intent == ResolveIntent::Replay {
+            // Checked before the model call too, but another writer (Syncthing)
+            // can bring in a newer note while the model runs.
+            notes.refuse_outdated(trace_id)?;
         }
+        let SessionNotes {
+            mut current, extras, ..
+        } = notes;
+        if current.is_none() && intent == ResolveIntent::Replay {
+            // An inbox outside the vault is not scanned; the receipt names the
+            // note there. Inside the vault the scan has the last word.
+            current = resolve_prior_note(&vault_root, trace_id, &source_url, &body_hash, intent)?
+                .filter(|path| !is_inside(path, &vault_root));
+        }
+        (current, extras)
+    } else {
+        (prior_note, Vec::new())
     };
     if replace && target.is_none() && follows_prior.is_some() {
         log::warn!(
@@ -735,15 +765,15 @@ pub(crate) async fn process_session_inner(
     // The copy comes before `distilled.yml`: a replay's trace already holds the
     // distillation the note was made from, and a failed copy must leave both.
     if let Some(target) = &target
-        && (replace || intent == ResolveIntent::Replay)
+        && protects_note
     {
         if distilled.meta.validation.is_degraded() {
             return Ok(refuse_degraded(&config.staging, trace_id, target, &distilled, method));
         }
         save_replaced_note(&config.staging, trace_id, target)?;
     }
-    if let Err(e) = crate::stages::distill::write_distilled_yml(&config.staging, trace_id, &distilled) {
-        log::warn!("[{trace_id}] process_session_inner: persist distilled.yml failed: {e:#}");
+    if protects_note {
+        stage_distilled(&config.staging, trace_id, &distilled);
     }
 
     let note_path = match &target {

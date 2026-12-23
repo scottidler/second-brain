@@ -651,6 +651,27 @@ async fn a_bulk_replay_skips_the_outdated_trace_and_replays_the_current_one() {
         assert_eq!(session.replay(opts).await.0.unwrap().succeeded, 1);
         assert_eq!(std::fs::read_to_string(session.note()).unwrap(), raw);
 
+        // The fork is dated today, the current note is not. The harvest state
+        // still says which one is current.
+        let state_path = vault::paths::borg_harvest_state();
+        let mut state = crate::harvest::watermark::WatermarkState::load(&state_path).unwrap();
+        state.published.insert(
+            SESSION.to_string(),
+            crate::harvest::watermark::PublishedEntry {
+                note_path: session.note().display().to_string(),
+                n_msgs: 1,
+                body_hash: "h".to_string(),
+                trace: Some(CURRENT_TRACE.to_string()),
+            },
+        );
+        state.save(&state_path).unwrap();
+        let before = session.files(OLD_TRACE);
+        let err = session.replay(one(OLD_TRACE)).await.0.expect_err("still outdated");
+        assert!(err.downcast_ref::<OutdatedTrace>().is_some(), "{err:#}");
+        assert_eq!(session.files(OLD_TRACE), before);
+        assert_eq!(session.replay(one(CURRENT_TRACE)).await.0.unwrap().succeeded, 1);
+        assert!(session.note().exists(), "the current note keeps its path");
+
         // With no note left there is nothing to be outdated against.
         std::fs::remove_dir_all(session.vault.path().join("notes")).unwrap();
         std::fs::remove_dir_all(session.vault.path().join("inbox")).unwrap();

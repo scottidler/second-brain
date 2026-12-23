@@ -115,23 +115,80 @@ static INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, VaultIndex>>> = LazyLock::ne
 pub struct SessionNotes {
     /// The note a replace overwrites. `None` when the session has no live note.
     pub current: Option<PathBuf>,
+    /// The `trace:` that note records.
+    pub current_trace: Option<String>,
     /// Its other notes, superseded ones included: a replace removes them.
     pub extras: Vec<PathBuf>,
 }
+
+impl SessionNotes {
+    /// Fail with [`OutdatedTrace`] unless `trace_id` produced the session's
+    /// current note, or the session has none.
+    pub fn refuse_outdated(&self, trace_id: &str) -> Result<(), OutdatedTrace> {
+        match &self.current {
+            Some(note) if self.current_trace.as_deref() != Some(trace_id) => Err(OutdatedTrace {
+                trace_id: trace_id.to_string(),
+                note: note.clone(),
+                current: self.current_trace.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A stage-2 replay without `--fork` was asked for a trace that did not produce
+/// the session's current note, so it would overwrite that note with another
+/// transcript. A typed error, so a bulk replay can tell it from a failure.
+#[derive(Debug)]
+pub struct OutdatedTrace {
+    pub trace_id: String,
+    /// The session's current note.
+    pub note: PathBuf,
+    /// The trace that note records. `None` when it has no `trace:`, which
+    /// proves nothing about where it came from.
+    pub current: Option<String>,
+}
+
+impl std::fmt::Display for OutdatedTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            trace_id,
+            note,
+            current,
+        } = self;
+        let note = note.display();
+        match current {
+            Some(current) => write!(
+                f,
+                "trace {trace_id} is outdated: the session's current note came from trace {current} ({note}); \
+                 replay {current}, or pass --fork to publish {trace_id} as a second note"
+            ),
+            None => write!(
+                f,
+                "trace {trace_id} cannot be shown to be current: the session's note records no trace ({note}); \
+                 pass --fork to publish {trace_id} as a second note, or rewrite the note with \
+                 `sb borg harvest --force`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OutdatedTrace {}
 
 /// Find the notes of the session `source` names (`clyde://<primary-id>`).
 ///
 /// Only a `type: session` note is the session's own: a hand-written note can
 /// cite a session in `source:`, so it is logged and left out of both lists. A
 /// superseded note is never `current` and its chain is never followed, because
-/// it can end at another session's note. Of the rest `current` is the newest
-/// `date:`, then the newest `ingested:`, then a note outside `inbox/` (cortex
+/// it can end at another session's note. Of the rest `current` is the one the
+/// harvest state records (`recorded_trace`): a fork is dated later, but it is
+/// not the note a replace updates. Then the newest `date:`, then `ingested:`, then a note outside `inbox/` (cortex
 /// promotes by copy then delete, so a scan can see both), then the first path.
 ///
 /// Scans fresh rather than reading the memoized index, which goes stale as soon
 /// as cortex moves a note. The body hash is not compared: a cleaned transcript
 /// changes it.
-pub fn session_notes(vault_root: &Path, source: &str) -> Result<SessionNotes> {
+pub fn session_notes(vault_root: &Path, source: &str, recorded_trace: Option<&str>) -> Result<SessionNotes> {
     let (own, foreign): (Vec<Note>, Vec<Note>) = note::scan_vault(vault_root, &ScanConfig::default())
         .with_context(|| format!("harvest::identity: scan_vault {}", vault_root.display()))?
         .into_iter()
@@ -150,19 +207,26 @@ pub fn session_notes(vault_root: &Path, source: &str) -> Result<SessionNotes> {
         .partition(|n| n.frontmatter.extra.contains_key(SUPERSEDED_BY_KEY));
     live.sort_by(|a, b| {
         let (fa, fb) = (&a.frontmatter, &b.frontmatter);
-        fb.date
-            .cmp(&fa.date)
+        let recorded = |fm: &Frontmatter| recorded_trace.is_some() && fm.trace.as_deref() == recorded_trace;
+        recorded(fb)
+            .cmp(&recorded(fa))
+            .then_with(|| fb.date.cmp(&fa.date))
             .then_with(|| fb.ingested.cmp(&fa.ingested))
             .then_with(|| a.path.starts_with(INBOX_DIR).cmp(&b.path.starts_with(INBOX_DIR)))
             .then_with(|| a.path.cmp(&b.path))
     });
+    let current_trace = live.first().and_then(|n| n.frontmatter.trace.clone());
     let mut live = live.into_iter().map(|n| vault_root.join(&n.path));
     let current = live.next();
     let extras: Vec<PathBuf> = live
         .chain(superseded.iter().map(|n| vault_root.join(&n.path)))
         .collect();
     log::debug!("harvest::identity::session_notes: source={source} current={current:?} extras={extras:?}");
-    Ok(SessionNotes { current, extras })
+    Ok(SessionNotes {
+        current,
+        current_trace,
+        extras,
+    })
 }
 
 /// Resolve the note this publish should REPLACE, if any. Absolute path or

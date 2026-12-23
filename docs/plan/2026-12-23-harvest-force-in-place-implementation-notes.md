@@ -136,3 +136,32 @@ Each change was removed on its own, then the source restored.
 
 ### Open questions
 - None.
+
+## Audit fixes (panel round 2)
+
+### Design decisions
+- `session_notes` (`borg/src/harvest/identity.rs`) takes the trace the harvest state records and prefers the note that carries it. A forced harvest passes the entry it was planned from, a replay loads the state file.
+- `OutdatedTrace` moved to `harvest::identity`, because the check now also runs in `process_session_inner`, under the write lock.
+- A replay with no note in the vault falls back to the receipt's note path only when that note is outside the vault. Supersedes the Phase 2 tradeoff that says a differently placed inbox loses only a tie-break.
+- `render_note` (`borg/src/markdown.rs`) quotes a carried key that needs it. This also fixes replays, which wrote broken frontmatter for such a key before this work.
+- A publish that is not a replace or a replay stages `distilled.yml` right after the model call, as v0.22.11 did.
+- A bulk replay prints its totals: `replay: 3 replayed, 2 skipped, 1 failed`.
+
+### Deviations
+- The audit fixes are one commit after Phase 4, not folded into the phase commits.
+- `follows_survives_a_replace` is renamed `follows_survives_a_replay_with_fork`, which is what it tests.
+
+### Tradeoffs
+- Quoting keys in the shared renderer vs. only in the session handler: every caller writes keys through the same loop, and a key that needs no quotes is unchanged.
+
+### Proof that the tests bite
+Each fix was removed on its own and the session, harvest, replay and markdown tests run. The unaltered control passed.
+- Recorded trace ignored: `session_notes_picks_the_recorded_trace_over_a_newer_note`, `a_forced_harvest_after_a_fork_keeps_the_recorded_notes_path`, `a_bulk_replay_skips_the_outdated_trace_and_replays_the_current_one`. Not passed by the session handler: the last two. Not passed by the replay: the last one.
+- No second check under the lock: `a_replay_never_overwrites_a_note_another_trace_wrote_meanwhile`.
+- No receipt fallback: `a_replay_finds_its_note_in_an_inbox_outside_the_vault`.
+- `distilled.yml` written late: `a_new_notes_distillation_is_staged_before_the_note_is_written`, and four more.
+- Key not quoted: `a_replace_keeps_the_path_and_everything_borg_does_not_own`.
+- Totals swapped: `a_bulk_replay_ends_with_its_totals`.
+
+### Open questions
+None.

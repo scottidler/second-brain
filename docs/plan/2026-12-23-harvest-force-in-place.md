@@ -48,7 +48,7 @@ Cause:
 - **Crash recovery of a nightly new note.** Excluded, it behaves as today: a retry may overwrite the note it wrote, degraded or not. Refusing there would leave the session out of the harvest state, and a second note would appear when the session grows.
 - **Renaming notes that already have a poor filename.** Excluded. In place means the filename stays, even when the title changes.
 - **Restoring tags the December harvests dropped.** Excluded. A data repair, not this behavior.
-- **Exit codes.** Excluded. `harvest` and `replay` exit 0 when a thread fails today, and this doc keeps that.
+- **Exit codes.** Excluded. `harvest` and `replay` exit 0 when a thread fails today, and this doc keeps that. Replaying one named outdated trace exits 1: it is refused before any work, like a scratch trace.
 - **Notes left behind when their session was folded into another thread's note.** Parked. Revisit when a harvest leaves a new one behind.
 - **Keeping links to a session's extra notes.** Parked. When a session has several notes, the extras are still deleted. No session had more than one on 2026-12-23. Revisit when one appears with links to it.
 - **Clearing the `degraded` flag on a receipt when a replay repairs the note.** Parked. Nothing here reads that flag. Revisit if the `sb doctor` count misleads again.
@@ -72,10 +72,10 @@ Order of work in `process_session_inner` for a replace:
 
 1. Distill the transcript and classify tags. No vault read yet.
 2. Take `NOTE_WRITE_LOCK`.
-3. `identity::session_notes(vault_root, source)` scans the vault once and returns the target and its extras.
+3. `identity::session_notes(vault_root, source, recorded_trace)` scans the vault once and returns the target and its extras.
 4. If there is a target and `distilled.meta.validation.is_degraded()`: save the rejected distillation, return a refusal. Stop.
 5. If there is a target: save a copy of it to staging, log the copy's path, then confirm the target still exists. Any failure stops here with nothing changed.
-6. Write `distilled.yml` to staging.
+6. Write `distilled.yml` to staging. A nightly publish writes it right after the model call, as today, so a timeout cannot lose it.
 7. Merge the target's frontmatter, render, write atomically.
 8. Remove the extras that still exist through `rkvr`, then record the landed path. If the removal fails, log an error and still report the note as landed.
 
@@ -92,7 +92,8 @@ Why the lookup moves after the model call: the call takes seconds to minutes, an
 - Match `source: clyde://<primary-id>` **and** `type: session`. A hand-written note can cite a session: the vault has one (`type: note`, `origin: assisted`). It is neither target nor extra, and is logged. Today's `retire_other_notes` would delete it.
 - Do not compare `harvest-body-hash`, as the existing resolver does. A cleaned transcript changes that hash.
 - Skip notes that carry `superseded-by:`. They are never the target, and their chain is never followed: it can end at another session's note.
-- Of the rest, take the newest `date:`, then the newest `ingested:`, then a note outside `inbox/`, then the first path. Cortex promotes by copy then delete, so a scan can see both copies, and the `inbox/` one is about to go.
+- Of the rest, take the note whose `trace:` the harvest state records. A `--fork` note is dated later, but it is not the note to update.
+- If no note carries that trace, take the newest `date:`, then the newest `ingested:`, then a note outside `inbox/`, then the first path. Cortex promotes by copy then delete, so a scan can see both copies, and the `inbox/` one is about to go.
 - Everything else that matched, superseded notes included, is an extra.
 - A note renamed by hand is found. So is one missing from the harvest state.
 - If the harvest state has an entry for the session but no note is found, log a warning and publish new. The note was deleted, or its frontmatter does not parse.
@@ -118,6 +119,8 @@ Why the lookup moves after the model call: the call takes seconds to minutes, an
 **Replaying an old trace**
 
 - A stage-2 replay without `--fork` first reads the session's current note. If that note carries a different trace, it refuses before the model call and names the current trace.
+- It checks again under the lock, because another writer such as Syncthing can bring in a newer note during the model call.
+- If the scan finds no note, a replay also tries the note its receipt names, when that note is outside the vault (an inbox outside the vault is not scanned).
 - In bulk (`replay --from-stage 2 --since`), such a trace is skipped and counted as skipped, not failed. Bulk runs in directory order, so today an older transcript can land last.
 - So a replay only rewrites the note its trace produced, and the watermark, which replay never updates, stays right.
 
@@ -130,13 +133,13 @@ Why the lookup moves after the model call: the call takes seconds to minutes, an
 No schema change, no new frontmatter key. Two staged files under `stages/<trace>/attachments/`:
 
 - `replaced-<unix-seconds>.md`: the target's bytes before the overwrite. The timestamp keeps a second replay from erasing the first copy. To restore one, take the trace from the note's frontmatter and copy the file back.
-- `refused-distilled.yml`: the distillation a refusal rejected, raw model output included.
+- `refused-distilled.yml`: the distillation a refusal rejected, with the raw model output when the distiller kept it.
 
 Both expire with their trace. `sb borg retention sweep`, which an operator runs by hand, removes trace directories untouched for `staging.retention-days` (14 on ripr). Writing `distilled.yml` after the copy restarts that clock.
 
 ### API Design
 
-- `identity::session_notes(vault_root: &Path, source: &str) -> Result<SessionNotes>` where `SessionNotes { current: Option<PathBuf>, extras: Vec<PathBuf> }`.
+- `identity::session_notes(vault_root: &Path, source: &str, recorded_trace: Option<&str>) -> Result<SessionNotes>` where `SessionNotes { current: Option<PathBuf>, current_trace: Option<String>, extras: Vec<PathBuf> }`.
 - `stages::distill::distill_for_publish_session` stops writing `distilled.yml`. Its one caller writes it after the refusal check.
 - `retire_prior` becomes `replace` on `ThreadDecision` (moved from `HarvestPlan`), `ContentKind::Session` and the functions that pass it. The old name described the delete.
 - CLI: no new flags. Report changes:
@@ -218,6 +221,13 @@ All 2026-12-23. Panel round 1: Architect approved as written; Staff Engineer ask
 - **An outdated trace is refused, not replayed.** The panel suggested updating the watermark for a named trace. Refusing covers both cases with one rule. `--fork` still replays an old trace into a second note, and the staged copy restores an old version.
 - **A session in the harvest state with no readable note publishes new, with a warning.** The panel suggested failing it. 326 recorded sessions have no live note, so that would block a forced harvest of any of them.
 - **Two copies saved in the same second are not handled.** It takes two replays of one trace, each after its own model call, under an exclusive lock.
+
+Implementation audit (panel round 2, on the finished code): every plan bullet delivered; four regressions against v0.22.11 and three smaller findings fixed.
+
+- **The harvest state decides which note is current, before any date.** The first version used the newest date, so after `replay --fork` the fork counted as current and the session's own trace was refused.
+- **Deferred: `staging.layout: per-stage` does not restart the retention clock on a recovery copy.** The layout split is older than this work, and ripr uses `per-trace`.
+- **Deferred: `ingested:` is compared as text.** It is wrong only for two notes with the same `date:` written either side of the autumn clock change.
+- **Deferred: `harvest --force --fork` rewrites the note when the session is missing from the harvest state and its transcript is unchanged.** v0.22.11 does the same.
 
 ## Alternatives Considered
 

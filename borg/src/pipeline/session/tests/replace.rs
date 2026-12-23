@@ -250,7 +250,10 @@ async fn a_replace_keeps_the_path_and_everything_borg_does_not_own() {
         let note = &published.note;
         edit(note, &format!("date: {}", date_of(note)), "date: 2026-07-04");
         edit(note, "status: unread", "status: read");
-        inject_frontmatter(note, "custom-field: engineering\ncortex-quality-score: 87\n");
+        inject_frontmatter(
+            note,
+            "custom-field: engineering\n\"review: scope\": team\ncortex-quality-score: 87\n",
+        );
         set_tags_on_disk(note, &["ai", "rust"]);
         let old_hash = frontmatter_of(note).get("harvest-body-hash").cloned();
 
@@ -263,6 +266,7 @@ async fn a_replace_keeps_the_path_and_everything_borg_does_not_own() {
         assert_eq!(text("date"), Some("2026-07-04"), "{name}");
         assert_eq!(text("status"), Some("read"), "{name}");
         assert_eq!(text("custom-field"), Some("engineering"), "{name}");
+        assert_eq!(text("review: scope"), Some("team"), "{name}: a key that needs quotes");
         assert_eq!(
             fm.get("cortex-quality-score").and_then(|v| v.as_u64()),
             Some(87),
@@ -297,6 +301,101 @@ async fn a_replace_finds_a_note_that_moved_during_the_distill() {
         assert_eq!(landed, moved, "{name}");
         assert_eq!(all_notes(published.vault.path()), vec![moved.clone()], "{name}");
         assert!(std::fs::read_to_string(&moved).unwrap().contains("The new summary."));
+    }
+}
+
+/// A forced harvest after a `--fork` updates the note the harvest state records,
+/// not the fork, which is dated later.
+#[tokio::test]
+async fn a_forced_harvest_after_a_fork_keeps_the_recorded_notes_path() {
+    let published = Published::new().await;
+    let fork = published.cite("notes/fork.md", "type: session\ndate: 2099-01-01\ntrace: hv-f0rk0000\n");
+    let recorded = watermark::PublishedEntry {
+        note_path: String::new(),
+        n_msgs: 42,
+        body_hash: watermark::body_hash(REPLACE_BODY),
+        trace: Some(FIRST_TRACE.to_string()),
+    };
+    let result = publish_session_with_follows(
+        &published.config,
+        "New Subject",
+        PRIMARY,
+        "hv-f0rced00",
+        ResolveIntent::FollowUp,
+        Some(recorded),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.note_path.as_deref(), published.note.to_str());
+    assert!(!fork.exists(), "one note per session");
+}
+
+/// Another writer can bring in a newer note while a replay's model call runs.
+#[tokio::test]
+async fn a_replay_never_overwrites_a_note_another_trace_wrote_meanwhile() {
+    let published = Published::new().await;
+    let newer = published.staging.path().join("newer.md");
+    let text = format!("---\ntitle: N\nsource: clyde://{PRIMARY}\ntype: session\ntrace: hv-00000002\n---\n\nNewer.\n");
+    std::fs::write(&newer, &text).unwrap();
+    published.stub().move_during_distill(&newer, &published.note);
+
+    let err = published
+        .publish(FIRST_TRACE, ResolveIntent::Replay, true)
+        .await
+        .unwrap_err();
+
+    assert!(format!("{err:#}").contains("is outdated"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&published.note).unwrap(), text);
+}
+
+/// The vault scan does not reach an inbox outside the vault, but the receipt
+/// names the note there.
+#[tokio::test]
+async fn a_replay_finds_its_note_in_an_inbox_outside_the_vault() {
+    let mut published = Published::new().await;
+    let outside = TempDir::new().unwrap();
+    published.config.vault.inbox_path = Some(outside.path().display().to_string());
+    std::fs::remove_file(&published.note).unwrap();
+    let trace = "hv-0u751de0";
+    let conn = receipts::open_default().unwrap();
+    receipts::record_received(
+        &conn,
+        trace,
+        IngestMethod::Harvest,
+        vault::receipts::ReceiptKind::Session,
+        "",
+    )
+    .unwrap();
+    drop(conn);
+    let first = published.publish(trace, ResolveIntent::NewNote, false).await.unwrap();
+    published.stub().reply("another-subject", "Replayed.");
+
+    let again = published
+        .publish_as_stubbed(trace, ResolveIntent::Replay, true)
+        .await
+        .unwrap();
+
+    assert_eq!(again.note_path.as_deref(), first.to_str());
+    assert_eq!(all_notes(outside.path()), vec![first]);
+}
+
+/// The distillation of a nightly note is staged before anything that can hang,
+/// so a hard timeout does not lose it.
+#[tokio::test]
+async fn a_new_notes_distillation_is_staged_before_the_note_is_written() {
+    let published = Published::new().await;
+    let staged = published.staging.path().join("hv-n1947001/distilled.yml");
+    let _held = NOTE_WRITE_LOCK.lock().await;
+    let publish = published.publish("hv-n1947001", ResolveIntent::FollowUp, false);
+    let appears = async {
+        while !staged.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = publish => panic!("the write lock is held"),
+        found = tokio::time::timeout(std::time::Duration::from_secs(10), appears) => found.expect("staged"),
     }
 }
 

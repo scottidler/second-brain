@@ -603,6 +603,30 @@ fn the_dry_run_labels_a_replace_as_a_replace() {
 }
 
 #[test]
+fn a_bulk_replay_ends_with_its_totals() {
+    use borg::replay::{ReplayMode, ReplayReport};
+    let report = |mode, dry_run| ReplayReport {
+        mode,
+        dry_run,
+        attempted: 6,
+        succeeded: 3,
+        failed: 1,
+        skipped: 2,
+    };
+    assert_eq!(
+        render_replay_totals(&report(ReplayMode::Matching { count: 6 }, false)).as_deref(),
+        Some("replay: 3 replayed, 2 skipped, 1 failed")
+    );
+    for quiet in [
+        report(ReplayMode::Matching { count: 0 }, false),
+        report(ReplayMode::Matching { count: 6 }, true),
+        report(ReplayMode::Trace, false),
+    ] {
+        assert_eq!(render_replay_totals(&quiet), None);
+    }
+}
+
+#[test]
 fn harvest_resume_from_only_applies_to_a_forced_run() {
     let forced = HarvestHarness::try_parse_from(["sb", "--force", "--resume-from", "2h"]).unwrap();
     assert_eq!(forced.harvest.resume_from.as_deref(), Some("2h"));

@@ -264,7 +264,7 @@ impl BorgCli {
                     print_replay_event(event);
                 })
                 .await?;
-                let _ = report;
+                print_replay_report(&report);
                 Ok(())
             }
             Some(Command::Retention(args)) => match args.action {

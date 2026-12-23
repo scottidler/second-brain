@@ -556,10 +556,26 @@ fn session_notes_picks_the_newest_date_then_ingested_then_promoted_then_path() {
     for (name, notes) in cases {
         let dir = TempDir::new().unwrap();
         let [current, extra] = notes.map(|(rel, keys)| write_session_note(dir.path(), rel, keys));
-        let found = session_notes(dir.path(), SOURCE).unwrap();
+        let found = session_notes(dir.path(), SOURCE, None).unwrap();
         assert_eq!(found.current, Some(current), "{name}");
         assert_eq!(found.extras, [extra], "{name}");
     }
+}
+
+/// A `--fork` note is dated later than the note the harvest state records.
+#[test]
+fn session_notes_picks_the_recorded_trace_over_a_newer_note() {
+    let dir = TempDir::new().unwrap();
+    let recorded = write_session_note(dir.path(), "notes/z.md", "date: 2026-02-01\ntrace: hv-1\n");
+    let fork = write_session_note(dir.path(), "notes/a.md", "date: 2026-02-02\ntrace: hv-2\n");
+
+    let found = session_notes(dir.path(), SOURCE, Some("hv-1")).unwrap();
+    assert_eq!((found.current, found.extras), (Some(recorded), vec![fork.clone()]));
+    assert_eq!(found.current_trace.as_deref(), Some("hv-1"));
+
+    // A recorded trace no note carries decides nothing.
+    let found = session_notes(dir.path(), SOURCE, Some("hv-gone")).unwrap();
+    assert_eq!(found.current, Some(fork));
 }
 
 #[test]
@@ -572,7 +588,7 @@ fn session_notes_leaves_out_other_types_and_never_picks_a_superseded_note() {
     // A malformed value still marks the note as superseded.
     let malformed = write_session_note(root, "notes/older.md", "superseded-by:\n");
 
-    let found = session_notes(root, SOURCE).unwrap();
+    let found = session_notes(root, SOURCE, None).unwrap();
     assert_eq!(found.current, None);
     assert_eq!(found.extras, [superseded, malformed]);
 }
@@ -580,5 +596,5 @@ fn session_notes_leaves_out_other_types_and_never_picks_a_superseded_note() {
 #[test]
 fn session_notes_fails_on_a_vault_it_cannot_read() {
     let dir = TempDir::new().unwrap();
-    assert!(session_notes(&dir.path().join("missing"), SOURCE).is_err());
+    assert!(session_notes(&dir.path().join("missing"), SOURCE, None).is_err());
 }
