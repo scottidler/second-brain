@@ -158,8 +158,8 @@ fn sort_threads(threads: &mut [Thread]) {
 
 /// Undo merges between sessions that each own a published note. A `--force`
 /// window, or a clyde reindex that re-offers old rows, clusters sessions that
-/// separate runs published separately; left merged, the new note repeats content
-/// the other owners' notes still hold.
+/// separate runs published separately; left merged, the primary's note repeats
+/// content the other owners' notes still hold.
 /// Each owner anchors its own thread. An unpublished member joins the closest
 /// earlier owner, or the first owner when none precedes it.
 pub fn split_by_owner(threads: Vec<Thread>, owns_note: impl Fn(&str) -> bool) -> Vec<Thread> {

@@ -84,7 +84,6 @@ pub(super) fn print_receipt_detail(r: &borg::receipts::Receipt) {
 }
 
 pub(super) fn print_harvest_report(report: &borg::harvest::HarvestReport) {
-    use borg::harvest::watermark::Reappearance;
     use borg::types::IngestStatus;
 
     let publishable: Vec<_> = report.plan.publishable().collect();
@@ -98,11 +97,7 @@ pub(super) fn print_harvest_report(report: &borg::harvest::HarvestReport) {
             publishable.len()
         );
         for t in &publishable {
-            let kind = match &t.decision {
-                Reappearance::NewNote => "new",
-                Reappearance::FollowUp { .. } => "follow-up",
-                Reappearance::Skip { .. } => "skip",
-            };
+            let kind = plan_label(t);
             println!(
                 "  [{kind}] {} ({} session(s), {} msgs)",
                 t.primary_id,
@@ -155,6 +150,20 @@ pub(super) fn print_harvest_report(report: &borg::harvest::HarvestReport) {
         report.parse_rejections.len(),
         report.plan.new_cursor
     );
+}
+
+/// The dry run's label for one thread. A replace (`--force` without `--fork`)
+/// is planned as a follow-up, or as new when the harvest state has no entry, so
+/// its flag is read before its decision.
+pub(super) fn plan_label(thread: &borg::harvest::ThreadDecision) -> &'static str {
+    use borg::harvest::watermark::Reappearance;
+
+    match &thread.decision {
+        Reappearance::Skip { .. } => "skip",
+        _ if thread.replace => "replace",
+        Reappearance::NewNote => "new",
+        Reappearance::FollowUp { .. } => "follow-up",
+    }
 }
 
 /// A live harvest's header: failures are counted apart from what published.

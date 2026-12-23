@@ -99,8 +99,8 @@ fn harvest_publish_path(
 /// Frontmatter keys this handler adds on top of [`markdown::RENDER_NOTE_KEYS`]
 /// (design doc: Data Model, "plus session additions"). `follows` is
 /// borg-owned like `slug:`: a replace REWRITES it from a fresh derivation
-/// (either the current publish's own follow-up prior, or - on a plain replay -
-/// the value carried off the note being replaced), rather than leaving the
+/// (either the current publish's own follow-up prior, or - on a `replay --fork`
+/// or crash recovery - the value carried off the note being overwritten), rather than leaving the
 /// generic carry-forward loop touch it. See [`FOLLOWS_KEY`] /
 /// [`resolve_follows_stem`].
 const SESSION_OWNED_KEYS: &[&str] = &[
@@ -188,7 +188,7 @@ struct PriorFrontmatter {
     status: Option<serde_yaml::Value>,
     /// The prior `follows:` value (a bare filename stem), if the note being
     /// replaced carried one. `resolve_follows_stem`'s fallback source on a
-    /// plain replay (no fresh follow-up prior for THIS publish) - the value
+    /// `replay --fork` (no fresh follow-up prior for THIS publish) - the value
     /// is carried forward unchanged rather than re-resolved, since a bare
     /// stem already survives a cortex move by construction (see
     /// [`FOLLOWS_KEY`]).
@@ -783,11 +783,10 @@ pub(crate) async fn process_session_inner(
     // every other key forward verbatim, `status:` included (its value is user
     // state, not borg's). A carried key never displaces a freshly-derived one.
     let mut status = Some(vault::schema::Status::Unread);
-    // `follows:` back-link. A genuine follow-up resolves
-    // its prior note FRESH (`follows_prior` is `Some` only for that case); a
-    // plain replace/replay falls back to whatever the note being replaced
-    // already carried, so the key (and the body wikilink re-derived from it
-    // below) survives a replay untouched. `None` for a brand-new,
+    // `follows:` back-link. A genuine follow-up resolves its prior note FRESH
+    // (from `follows_prior`). `replay --fork` and crash recovery fall back to
+    // what the note being overwritten already carried, so the key (and the
+    // body wikilink re-derived from it below) survives. `None` for a
     // never-published note, and on every replace: `follows:` only ever names
     // an older note of this same session, and a replace leaves just one.
     let mut follows_stem: Option<String> = follows_prior

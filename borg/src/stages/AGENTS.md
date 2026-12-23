@@ -44,5 +44,5 @@ Config-selectable via `StagingLayout`:
 - `classify.rs` — Gate 1 block-page detection on fetched bytes.
 - `extract.rs` — Stage 1 extractor dispatch (text / OCR / transcription).
 - `summarize.rs` — Stage 2 LLM summarize/distill + Gate 2 paraphrase detection.
-- `distill.rs` — per-type distillers → `vault::distilled::Distilled`.
+- `distill.rs` — per-type distillers → `vault::distilled::Distilled`. Each persists `distilled.yml`, except `distill_for_publish_session`: its caller (`pipeline/session.rs`) writes it only after the refusal check, so a refused replay leaves the trace's earlier one. A session publish may also stage `attachments/replaced-<unix-seconds>.md` (the note about to be overwritten) and `attachments/refused-distilled.yml`.
 - `fetcher.rs` — `Fetcher` trait + browser-UA and caching implementations (the Jina/fabric/multi chain was removed as dead code).

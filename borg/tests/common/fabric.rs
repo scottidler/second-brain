@@ -42,13 +42,30 @@ impl StubFabric {
 
     /// Answer every later distill with this slug and summary.
     pub fn reply(&self, slug: &str, summary: &str) {
+        self.write_reply(REPLY, slug, summary);
+    }
+
+    /// Answer a later distill of a transcript containing `marker` with this
+    /// slug and summary. No marker may contain another.
+    #[allow(dead_code)]
+    pub fn reply_for(&self, marker: &str, slug: &str, summary: &str) {
+        self.write_reply(&format!("reply-for-{marker}.yml"), slug, summary);
+    }
+
+    /// Fail every later distill of a transcript containing `marker`.
+    #[allow(dead_code)]
+    pub fn fail_for(&self, marker: &str) {
+        std::fs::write(self.dir.join(format!("fail-for-{marker}")), "").unwrap();
+    }
+
+    fn write_reply(&self, file: &str, slug: &str, summary: &str) {
         let claim = serde_yaml::Mapping::from_iter([("text".into(), "The stub made one claim.".into())]);
         let reply = serde_yaml::Mapping::from_iter([
             ("summary".into(), summary.into()),
             ("slug".into(), slug.into()),
             ("claims".into(), serde_yaml::Value::Sequence(vec![claim.into()])),
         ]);
-        std::fs::write(self.dir.join(REPLY), serde_yaml::to_string(&reply).unwrap()).unwrap();
+        std::fs::write(self.dir.join(file), serde_yaml::to_string(&reply).unwrap()).unwrap();
     }
 
     /// Fail every later distill, until the next `reply`.

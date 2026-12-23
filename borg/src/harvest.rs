@@ -22,8 +22,8 @@
 //!   update
 //! - [`identity`] - trace-keyed prior-note resolution (design doc
 //!   `docs/design/2026-08-15-harvest-note-identity-trace-keyed-replace.md`),
-//!   so a replay/re-appearance replaces the note a trace already produced
-//!   instead of forking a sibling
+//!   so a replay or crash recovery rewrites the note already produced instead
+//!   of writing a sibling, and the session lookup a `--force` replace uses
 
 pub mod cluster;
 pub mod contract;

@@ -5,14 +5,17 @@
 **Status:** Implemented
 **Review Passes Completed:** review-panel rounds 1-3 (Architect + Staff Engineer, cross-model). Round 1: 5 must-fix, folded. Round 2: 7 must-fix, folded. Round 3 (delta review of the un-deferrals): 2 must-fix + 3 approved-with-edits, folded. Nothing deferred; no open questions.
 
-> **Amended 2026-10-15 (2667c2e):** `--force` no longer forks. A forced
-> re-harvest, and `sb borg replay --from-stage 2`, still publish under the new
-> id, then remove every other note carrying the same `source:` through rkvr.
-> `--fork` (which requires `--force` on harvest) keeps the old notes, the
-> behavior this doc specified. A month of forced re-harvests had left 96
-> sessions with 2-5 notes each. The nightly harvest's own `FollowUp` notes are
-> unchanged. Lines below that say `--force` forks describe the pre-amendment
-> design.
+> **Amended 2026-10-15 (2667c2e) and 2026-12-23
+> (`docs/plan/2026-12-23-harvest-force-in-place.md`):** `--force` no longer
+> forks. A forced re-harvest, and `sb borg replay --from-stage 2`, rewrite the
+> session's current note where it is, then remove the session's other notes
+> through rkvr. They never overwrite a note with a degraded distillation, and a
+> replay of a trace other than the one the note records is refused. `--fork`
+> (which requires `--force` on harvest) leaves the session's other notes alone.
+> A month of forced re-harvests had left 96 sessions with 2-5 notes each, and
+> publishing under a new filename broke links. The nightly harvest's own
+> `FollowUp` notes are unchanged. Lines below that say `--force` forks describe
+> the pre-amendment design.
 
 ## Summary
 

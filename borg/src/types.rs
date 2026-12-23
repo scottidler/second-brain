@@ -51,7 +51,8 @@ pub enum ContentKind {
     /// (`harvest::identity::ResolveIntent`). A stage-2 replay never builds a
     /// `ContentKind` - it calls `pipeline::session::process_session` directly
     /// with `ResolveIntent::Replay`.
-    /// `follows_prior` is `Some` only for a genuine `FollowUp` decision - the
+    /// `follows_prior` is `Some` only for a `FollowUp` decision, which a forced
+    /// re-harvest also gets (a replace writes no `follows:`) - the
     /// prior published entry `ThreadDecision.decision` carries, threaded
     /// through so the handler can back-link `follows:` to the note it
     /// continues (design doc `2026-08-15-harvest-note-identity-trace-keyed-

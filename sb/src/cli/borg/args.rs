@@ -247,13 +247,15 @@ pub struct HarvestCliArgs {
     /// harvest.dormant-after config.
     #[arg(long, env = "BORG_HARVEST_DORMANT_AFTER")]
     pub dormant_after: Option<String>,
-    /// Re-distill and re-publish in-scope already-published sessions. Part of
-    /// the watermark invariant ("I want a fresh distillation"), so it is
-    /// contract surface, not a hidden flag.
+    /// Re-distill in-scope published sessions and update each session's note
+    /// in place, removing its extra notes. Needs staging. A degraded result
+    /// leaves the note unchanged
+    // Part of the watermark invariant ("I want a fresh distillation"), so it
+    // is contract surface, not a hidden flag.
     #[arg(long)]
     pub force: bool,
-    /// With --force: keep each session's older notes beside the fresh one
-    /// instead of replacing them
+    /// With --force: publish a second note and leave the session's existing
+    /// notes as they are
     #[arg(long, requires = "force")]
     pub fork: bool,
     /// With --force: continue an interrupted run that started at this time (a
@@ -630,8 +632,9 @@ pub struct ReplayCliArgs {
     /// List what would be replayed and exit without writing
     #[arg(long)]
     pub dry_run: bool,
-    /// Session replay: keep the session's older notes beside the fresh one
-    /// instead of replacing them
+    /// Session replay: rewrite the note this trace itself produced, or publish
+    /// a new one if it has none, and leave the session's other notes. Needed to
+    /// replay an outdated trace
     #[arg(long)]
     pub fork: bool,
 }

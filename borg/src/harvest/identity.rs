@@ -65,9 +65,9 @@ const INBOX_DIR: &str = "inbox";
 /// literal cycle exists.
 const MAX_TOMBSTONE_DEPTH: usize = 8;
 
-/// Why we are publishing. Decides which resolution branches are legal --
-/// `FollowUp` is never a replace, because notes are immutable once published
-/// (`harvest/publish.rs` dispatches a follow-up as a brand new note).
+/// Why we are publishing. Decides which resolution branches are legal. A
+/// follow-up never overwrites a note: `harvest/publish.rs` dispatches it as a
+/// brand new note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveIntent {
     /// `sb borg replay <trace>`: the trace is authoritative, steps 1-2 only.
@@ -75,12 +75,13 @@ pub enum ResolveIntent {
     /// Harvest planner said `NewNote`: steps 1-2, plus the crash-recovery
     /// fallback (step 3).
     NewNote,
-    /// Harvest planner said `FollowUp`, or `--force --fork`: never resolves (a
-    /// `--force` replace finds its note with [`session_notes`]). Returned
-    /// unconditionally at the top of [`resolve_prior_note`] - load-bearing
-    /// because `classify_reappearance` returns `FollowUp` on `--force` before
-    /// consulting the body hash, so an unchanged `--force` re-harvest would
-    /// otherwise match the confirmation guard exactly.
+    /// Harvest planner said `FollowUp`, `--force` included:
+    /// [`resolve_prior_note`] returns `None` for it unconditionally. A
+    /// `--force` replace finds its note with [`session_notes`] instead. The
+    /// early return is load-bearing for `--force --fork`:
+    /// `classify_reappearance` returns `FollowUp` on `--force` before
+    /// consulting the body hash, so an unchanged re-harvest would otherwise
+    /// match the confirmation guard and overwrite the note it must keep.
     FollowUp,
 }
 
@@ -222,7 +223,7 @@ pub fn resolve_prior_note(
 
     // Step 3: crash-recovery fallback. NewNote only (Architecture: the intent
     // gate encodes "a brand new note, never an overwrite of the prior one" for
-    // FollowUp/--force; Replay never needs it because the trace itself is
+    // FollowUp; Replay never needs it because the trace itself is
     // authoritative there).
     if matches!(intent, ResolveIntent::NewNote)
         && let Some(candidates) = index

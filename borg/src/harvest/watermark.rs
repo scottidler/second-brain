@@ -10,7 +10,10 @@
 //! - otherwise fetch + hash: hash changed -> follow-up note; hash unchanged ->
 //!   Skip, but ADVANCE the snapshot's `n-msgs` so it never re-checks run after
 //!   run ("every processed appearance advances the published snapshot")
-//! - `--force`: re-distill regardless (a fresh distillation is the whole point)
+//! - `--force`: re-distill regardless (a fresh distillation is the whole point).
+//!   The decision reads as a follow-up; whether the session's note is rewritten
+//!   in place or a second one is published (`--fork`) is
+//!   `ThreadDecision::replace`
 //!
 //! Locking: the state takes an EXCLUSIVE advisory lock (a dedicated sibling
 //! `.lock` file, mirroring cortex's `embed.lock`), so a nightly timer run and a
@@ -222,9 +225,10 @@ pub enum Reappearance {
     /// Never-published id: an ordinary new note (`publish` publishes + records
     /// the first snapshot).
     NewNote,
-    /// Published id that gained real content (hash changed) or `--force`: a
-    /// follow-up note linking `prior`. `publish` publishes + records a new
-    /// snapshot.
+    /// Published id that gained real content (hash changed), published as a
+    /// follow-up note linking `prior`, or one re-run by `--force`, which
+    /// rewrites its note instead unless `--fork` is set. `publish` publishes +
+    /// records a new snapshot.
     FollowUp { prior: PublishedEntry },
     /// Published id with no material change. `snapshot_update` is `Some` when
     /// `n-msgs` grew but the body hash was unchanged: planning advances the

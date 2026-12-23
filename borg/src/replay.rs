@@ -659,16 +659,14 @@ async fn replay_session_stage2(
         return Ok((0, 0));
     }
 
-    // A replay rewrites the session's current note in place (`replace`). With
-    // `--fork`, `ResolveIntent::Replay` resolves the note this trace produced
+    // A replay rewrites the session's current note in place (`replace`), which
+    // drops any `follows:`. With `--fork`, `ResolveIntent::Replay` resolves the note this trace produced
     // by identity (trace + source + body hash) and writes THAT path. Either
     // way, a session whose note was deleted republishes as a new note.
     // `follows_prior: None` - a stage-2 replay carries no `ThreadDecision` (it
     // never went through `harvest::publish`), so it cannot know a fresh prior
-    // entry to back-link. A note that was originally published as a
-    // follow-up already carries its own `follows:` frontmatter; the handler
-    // carries that forward from the note being replaced rather than dropping
-    // it, so `follows:` survives a replace.
+    // entry to back-link. Under `--fork` the handler carries forward the
+    // `follows:` of the note this trace produced, when it rewrites one.
     let result = crate::pipeline::session::process_session(
         &body,
         &meta.members,

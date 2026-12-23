@@ -218,8 +218,9 @@ async fn publish_thread_inner<R: ExportReader>(
     // Publish intent, threaded from the planner's re-appearance decision
     // (trace-keyed-replace design). `NewNote` gets the crash-recovery
     // fallback; `FollowUp` never resolves a prior note, because a follow-up is
-    // a brand new note. A replace ignores the intent for the lookup and finds
-    // the session's own note.
+    // a brand new note. A replace (`--force` without `--fork`) is planned as
+    // one of those two, ignores the intent for the lookup and finds the
+    // session's own note.
     let intent = match &thread.decision {
         Reappearance::NewNote => ResolveIntent::NewNote,
         Reappearance::FollowUp { .. } => ResolveIntent::FollowUp,

@@ -574,6 +574,35 @@ fn the_harvest_header_counts_failures_apart_from_published_threads() {
 }
 
 #[test]
+fn the_dry_run_labels_a_replace_as_a_replace() {
+    use borg::harvest::ThreadDecision;
+    use borg::harvest::watermark::{PublishedEntry, Reappearance};
+    let follow_up = || Reappearance::FollowUp {
+        prior: PublishedEntry {
+            note_path: "inbox/a.md".into(),
+            n_msgs: 8,
+            body_hash: "h".into(),
+            trace: None,
+        },
+    };
+    let label = |decision, replace| {
+        plan_label(&ThreadDecision {
+            trace_id: "hv-1".into(),
+            primary_id: "s".into(),
+            member_ids: vec!["s".into()],
+            total_msgs: 8,
+            decision,
+            replace,
+            members: Vec::new(),
+        })
+    };
+    assert_eq!(label(follow_up(), true), "replace");
+    assert_eq!(label(Reappearance::NewNote, true), "replace");
+    assert_eq!(label(follow_up(), false), "follow-up");
+    assert_eq!(label(Reappearance::NewNote, false), "new");
+}
+
+#[test]
 fn harvest_resume_from_only_applies_to_a_forced_run() {
     let forced = HarvestHarness::try_parse_from(["sb", "--force", "--resume-from", "2h"]).unwrap();
     assert_eq!(forced.harvest.resume_from.as_deref(), Some("2h"));
