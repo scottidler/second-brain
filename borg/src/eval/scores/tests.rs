@@ -221,9 +221,10 @@ fn an_empty_required_set_covers_nothing() {
 }
 
 #[test]
-fn required_checks_are_the_deterministic_set_plus_both_judge_checks_per_model() {
+fn required_checks_are_the_deterministic_set_plus_judge_claims_per_model() {
     let required = required_checks(&["a".to_string(), "b".to_string()]);
-    assert_eq!(required.len(), DETERMINISTIC_CHECKS.len() + 4);
+    assert_eq!(required.len(), DETERMINISTIC_CHECKS.len() + 2);
+    assert!(required.iter().all(|c| c.check_name != CHECK_JUDGE_DISTILLATION));
     assert!(required.iter().any(|c| c.judge_model == "b"
         && c.check_name == CHECK_JUDGE_CLAIMS
         && c.rubric_version == CLAIMS_RUBRIC_VERSION));

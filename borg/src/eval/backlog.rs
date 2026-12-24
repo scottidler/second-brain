@@ -193,6 +193,7 @@ pub fn run_unscored(
         let model_opts = EvalOpts {
             judge_model: model.clone(),
             no_judge: false,
+            claims_only: true,
             emit_calibration: None,
             ..opts.clone()
         };

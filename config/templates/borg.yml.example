@@ -326,7 +326,7 @@ harvest:
 
 # Daily eval (sb-eval.timer): `sb borg eval --unscored` scores every successful
 # ingest still in staging and records each check in eval_scores. A trace is
-# covered when every deterministic check and both judge checks of EVERY model
+# covered when every deterministic check and the claims judge of EVERY model
 # in `judge-models` have a current, error-free row. The default list is
 # gemini-2.5-pro (the default judge: the distiller is Anthropic) then
 # claude-sonnet-5 (the second judge), so every note is judged by two vendors

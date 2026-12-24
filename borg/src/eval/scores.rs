@@ -83,25 +83,23 @@ pub struct RequiredCheck {
     pub rubric_version: String,
 }
 
-/// The required-check set: every deterministic check plus both judge checks of
+/// The required-check set: every deterministic check plus `judge-claims` of
 /// every model in `judge_models` (`eval.judge-models`).
+///
+/// `judge-distillation` is not required: `--inject` measured it at 0.07 to 0.57
+/// paired catch against the 0.80 floor, and it flags 0.32 to 0.46 of unmutated
+/// notes, so no re-measurement can make it trusted. `--inject` and `--staged`
+/// still run it. Its old rows stay in `eval_scores` and count for nothing.
 pub fn required_checks(judge_models: &[String]) -> Vec<RequiredCheck> {
     let deterministic = DETERMINISTIC_CHECKS.iter().map(|check| RequiredCheck {
         judge_model: NO_MODEL.to_string(),
         check_name: (*check).to_string(),
         rubric_version: DETERMINISTIC_RUBRIC_VERSION.to_string(),
     });
-    let judged = judge_models.iter().flat_map(|model| {
-        [
-            (CHECK_JUDGE_DISTILLATION, RUBRIC_VERSION),
-            (CHECK_JUDGE_CLAIMS, CLAIMS_RUBRIC_VERSION),
-        ]
-        .into_iter()
-        .map(move |(check, version)| RequiredCheck {
-            judge_model: model.clone(),
-            check_name: check.to_string(),
-            rubric_version: version.to_string(),
-        })
+    let judged = judge_models.iter().map(|model| RequiredCheck {
+        judge_model: model.clone(),
+        check_name: CHECK_JUDGE_CLAIMS.to_string(),
+        rubric_version: CLAIMS_RUBRIC_VERSION.to_string(),
     });
     deterministic.chain(judged).collect()
 }

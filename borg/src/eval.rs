@@ -100,6 +100,9 @@ pub struct EvalOpts {
     pub sample: Option<usize>,
     /// Skip both LLM judges; report only the deterministic metrics.
     pub no_judge: bool,
+    /// Skip `judge-distillation` and run only `judge-claims`: the scoring timer
+    /// ([`backlog::run_unscored`]), which no longer requires it.
+    pub claims_only: bool,
     /// `eval.claims-source-max-chars`: a source longer than this is not
     /// judgeable by `judge-claims`; a shorter one goes to it whole.
     pub claims_source_max_chars: usize,
@@ -120,6 +123,7 @@ impl Default for EvalOpts {
             staged_root: None,
             sample: None,
             no_judge: false,
+            claims_only: false,
             claims_source_max_chars: crate::config::DEFAULT_CLAIMS_SOURCE_MAX_CHARS,
             claims_timeout_secs: crate::config::DEFAULT_CLAIMS_TIMEOUT_SECS,
         }
@@ -394,6 +398,7 @@ pub fn evaluate(
         };
         let cached = if opts.rebuild_cache { None } else { cache.get(&key)? };
         let axis = match cached {
+            _ if opts.claims_only => None,
             Some(cj) => Some(cj),
             None => match judge.judge(&fx.kind, &record.source, &record.note_text) {
                 Ok(scores) => {

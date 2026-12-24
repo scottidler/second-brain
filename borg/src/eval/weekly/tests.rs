@@ -472,15 +472,14 @@ fn every_judge_check_prints_its_trust_state() {
     let env = Env::new();
     env.trace("tr-ok", Scores::AllPass);
     // judge-claims has one applicable class (number-swap): measured and clearing
-    // the floor makes it trusted. judge-distillation was never measured.
+    // the floor makes it trusted. judge-distillation is not a required check, so
+    // the report says nothing about it.
     let trust = [claims_trust(0.90, 30, "number-swap")];
     let report = build(&env.inputs(&trust), &Canned::new("unused"), MODEL, date()).unwrap();
     let text = report.render();
     let claims = text.lines().find(|l| l.contains("judge-claims")).unwrap();
     assert!(claims.contains("| trusted |"), "{claims}");
-    let distillation = text.lines().find(|l| l.contains("| judge-distillation |")).unwrap();
-    assert!(distillation.contains("UNTRUSTED"), "{distillation}");
-    assert!(distillation.contains("number-swap: never measured"), "{distillation}");
+    assert!(!text.contains("| judge-distillation |"), "{text}");
     assert!(
         text.contains(&format!("| {MODEL} | judge-claims |")),
         "each row names its judge model:\n{text}"
@@ -588,7 +587,7 @@ fn outcome_passed_when_the_remediated_trace_passes_every_required_check() {
     let env = remediated_env(Some(Scores::AllPass));
     let r = &remediated(&env)[0];
     assert_eq!(r.outcome, Outcome::Passed);
-    assert!(r.after.contains("all 7 required checks pass"), "{}", r.after);
+    assert!(r.after.contains("all 6 required checks pass"), "{}", r.after);
     assert!(
         r.before.contains("quote-grounding") && r.before.contains("0 of 1 quotes grounded"),
         "{}",
@@ -697,7 +696,7 @@ fn the_remediated_section_renders_each_entry_with_before_and_after() {
         text.contains("  - before: quote-grounding: 0 of 1 quotes grounded"),
         "{text}"
     );
-    assert!(text.contains("  - after: all 7 required checks pass"), "{text}");
+    assert!(text.contains("  - after: all 6 required checks pass"), "{text}");
 }
 
 // ---- candidates, writing, message, health ----
@@ -761,7 +760,7 @@ fn the_message_is_one_bounded_text_with_counts_top_categories_and_the_path() {
     );
     assert!(msg.contains("Top: Fabricated quotes (2)"), "{msg}");
     assert!(msg.contains("Remediated: 0 (0 passed, 0 still failing)"), "{msg}");
-    assert!(msg.contains("Untrusted judge checks: 2 of 2"), "{msg}");
+    assert!(msg.contains("Untrusted judge checks: 1 of 1"), "{msg}");
     assert!(msg.ends_with("Report: /data/eval-reports/2026-10-17.md"), "{msg}");
 
     let mut huge = report;
@@ -787,8 +786,8 @@ fn health_counts_failures_trust_remediation_and_the_newest_report() {
     assert_eq!(h.scored, 2);
     assert_eq!(h.failing, 2);
     assert_eq!(h.actionable, 2);
-    assert_eq!(h.judge_checks, 2);
-    assert_eq!(h.untrusted_checks.len(), 2);
+    assert_eq!(h.judge_checks, 1);
+    assert_eq!(h.untrusted_checks.len(), 1);
     assert_eq!(h.remediated, 1);
     assert_eq!(h.still_failing, 1);
     assert_eq!(h.last_report, Some(NaiveDate::from_ymd_opt(2026, 10, 10).unwrap()));

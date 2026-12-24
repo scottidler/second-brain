@@ -379,13 +379,16 @@ fn a_run_writes_a_current_row_for_every_required_check_of_every_model() {
             .all(|r| r.run_kind == RUN_KIND_BASELINE && r.run_id.is_empty() && r.error.is_none())
     );
     for model in &two {
-        for check in [CHECK_JUDGE_DISTILLATION, CHECK_JUDGE_CLAIMS] {
-            assert!(
-                rows.iter().any(|r| &r.judge_model == model && r.check_name == check),
-                "missing {model} {check}"
-            );
-        }
+        assert!(
+            rows.iter()
+                .any(|r| &r.judge_model == model && r.check_name == CHECK_JUDGE_CLAIMS),
+            "missing {model} {CHECK_JUDGE_CLAIMS}"
+        );
     }
+    assert!(
+        rows.iter().all(|r| r.check_name != CHECK_JUDGE_DISTILLATION),
+        "the timer run never calls judge-distillation"
+    );
     assert_eq!(
         rows.iter().filter(|r| r.judge_model.is_empty()).count(),
         DETERMINISTIC_CHECKS.len(),
@@ -404,9 +407,9 @@ fn a_run_writes_a_current_row_for_every_required_check_of_every_model() {
     assert!(covered);
 }
 
-struct FailingJudge;
-impl DistillationJudge for FailingJudge {
-    fn judge(&self, _: &str, _: &str, _: &str) -> Result<AxisScores> {
+struct FailingClaimJudge;
+impl ClaimJudge for FailingClaimJudge {
+    fn judge_claims(&self, _: &str, _: &str, _: &[String]) -> Result<Vec<ClaimVerdict>> {
         eyre::bail!("vendor 503")
     }
 }
@@ -417,10 +420,7 @@ fn a_failing_judge_writes_error_rows_and_leaves_the_trace_owed() {
     stage(&env.root, "tr-1", "a claim");
     succeed(&env.receipts, "tr-1", "2026-10-17T10:00:00Z");
     let judges = |_: &EvalOpts| -> Result<(Box<dyn DistillationJudge>, Box<dyn ClaimJudge>)> {
-        Ok((
-            Box::new(FailingJudge),
-            Box::new(MockClaimJudge::new(ClaimVerdict::Supported)),
-        ))
+        Ok((Box::new(MockJudge::new(axes())), Box::new(FailingClaimJudge)))
     };
     let run = run_unscored(
         &env.receipts,
@@ -435,7 +435,7 @@ fn a_failing_judge_writes_error_rows_and_leaves_the_trace_owed() {
     .unwrap();
     assert!(run.all_errored(), "the one trace errored on the one model");
     let rows = env.store.rows_for("tr-1").unwrap();
-    let err = rows.iter().find(|r| r.check_name == CHECK_JUDGE_DISTILLATION).unwrap();
+    let err = rows.iter().find(|r| r.check_name == CHECK_JUDGE_CLAIMS).unwrap();
     assert_eq!(err.error.as_deref(), Some("vendor 503"));
     let backlog = find_backlog(
         &env.receipts,
