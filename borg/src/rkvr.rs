@@ -14,6 +14,11 @@ use std::process::Command;
 
 use eyre::{Context, Result};
 
+/// Test-only: [`remove`] refuses any path inside a directory of this name.
+/// Permission bits cannot stand in for it, because CI runs as root.
+#[cfg(test)]
+pub(crate) const UNREMOVABLE_DIR: &str = "unremovable";
+
 /// Delete each path, preferring `rkvr rmrf`. Empty input is a no-op.
 ///
 /// - `rkvr` on PATH and succeeds -> archived, recoverable.
@@ -24,6 +29,14 @@ pub fn remove<P: AsRef<Path>>(paths: &[P]) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(test)]
+    if let Some(p) = paths
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|p| p.components().any(|c| c.as_os_str() == UNREMOVABLE_DIR))
+    {
+        eyre::bail!("test refusal: {}", p.display());
+    }
     // Tests bypass the real binary so the recovery store under
     // ~/.local/share/rkvr/ is not polluted on dev/CI machines that have rkvr.
     if cfg!(test) {

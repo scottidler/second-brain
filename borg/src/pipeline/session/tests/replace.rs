@@ -557,15 +557,14 @@ async fn a_replay_with_no_note_left_never_takes_an_occupied_filename() {
 /// does not turn a landed note into a failure.
 #[tokio::test]
 async fn a_replace_that_cannot_remove_an_extra_still_lands() {
-    use std::os::unix::fs::PermissionsExt;
     let published = Published::new().await;
-    let extra = published.cite("locked/older.md", "date: 2020-01-01\ntype: session\n");
-    let locked = extra.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let extra = published.cite(
+        &format!("{}/older.md", crate::rkvr::UNREMOVABLE_DIR),
+        "date: 2020-01-01\ntype: session\n",
+    );
 
     let result = published.publish("hv-f0rced00", ResolveIntent::FollowUp, true).await;
 
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(result.unwrap(), published.note);
     assert!(extra.exists(), "the removal must really have failed");
     assert!(
