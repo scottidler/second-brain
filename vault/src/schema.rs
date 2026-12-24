@@ -61,6 +61,8 @@ pub enum NoteType {
     /// Distilled Claude Code session/thread note produced by `sb borg harvest`
     /// (harvest-clyde-sessions design).
     Session,
+    /// The open-reminders checklist the daily note template lists from.
+    Reminders,
 }
 
 impl NoteType {
@@ -91,6 +93,7 @@ impl NoteType {
             Self::Digest => "digest",
             Self::Review => "review",
             Self::Session => "session",
+            Self::Reminders => "reminders",
         }
     }
 
@@ -128,6 +131,7 @@ impl NoteType {
             Self::Digest => "Periodic intel digest produced by `sb cortex intel`",
             Self::Review => "Vault review note produced by `sb cortex intel`",
             Self::Session => "Distilled Claude Code session, pulled by `sb borg harvest`",
+            Self::Reminders => "Reminders checklist; open items show in every daily note",
         }
     }
 
@@ -158,6 +162,7 @@ impl NoteType {
             Self::Digest,
             Self::Review,
             Self::Session,
+            Self::Reminders,
         ]
     }
 
@@ -251,6 +256,7 @@ impl FromStr for NoteType {
             "digest" => Ok(Self::Digest),
             "review" => Ok(Self::Review),
             "session" => Ok(Self::Session),
+            "reminders" => Ok(Self::Reminders),
             _ => Err(format!("unknown note type: {s}")),
         }
     }

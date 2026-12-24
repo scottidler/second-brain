@@ -73,6 +73,13 @@ fn test_note_type_session_variant() {
 }
 
 #[test]
+fn test_note_type_reminders_variant() {
+    assert_eq!("reminders".parse::<NoteType>(), Ok(NoteType::Reminders));
+    assert_eq!(NoteType::Reminders.as_str(), "reminders");
+    assert!(NoteType::all().contains(&NoteType::Reminders));
+}
+
+#[test]
 fn test_method_includes_harvest() {
     assert_eq!("harvest".parse::<Method>(), Ok(Method::Harvest));
     assert_eq!(Method::Harvest.as_str(), "harvest");

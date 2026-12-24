@@ -47,6 +47,7 @@ See also: [[frontmatter]], [[origin-values]], [[status-values]], [[tag-values]]
 | digest | Periodic intel digest produced by `sb cortex intel` |
 | review | Vault review note produced by `sb cortex intel` |
 | session | Distilled Claude Code session, pulled by `sb borg harvest` |
+| reminders | Reminders checklist; open items show in every daily note |
 
 ## Rules
 
