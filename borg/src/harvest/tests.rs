@@ -295,6 +295,80 @@ async fn write_rejections_leaves_yaml_and_a_rejected_receipts_row() {
     }
 }
 
+/// A plan over [`REJECTS`], traces freshly generated like every real run.
+async fn reject_plan() -> HarvestPlan {
+    let export = load(REJECTS);
+    plan_harvest(
+        &FakeReader::new(export.clone()),
+        export,
+        &opts(6, &["security-review"], false),
+        &WatermarkState::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_repeated_reject_dates_its_row_instead_of_adding_one() {
+    let staging = TempDir::new().unwrap();
+    let store = FsArtifactStore::new(staging.path(), StagingLayout::PerTrace);
+    let conn = crate::receipts::open_memory().unwrap();
+    let (first, second) = (reject_plan().await.rejections, reject_plan().await.rejections);
+    assert!(!first.is_empty());
+    assert_ne!(
+        first[0].trace_id, second[0].trace_id,
+        "each run generates its own traces"
+    );
+
+    write_rejections(&store, &conn, &first).unwrap();
+    conn.execute("UPDATE receipts SET received_at='2024-01-01T00:00:00Z'", [])
+        .unwrap();
+    write_rejections(&store, &conn, &second).unwrap();
+
+    let rows = crate::receipts::query(&conn, &crate::receipts::Filter::default()).unwrap();
+    let ids = |it: Vec<String>| it.into_iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        ids(rows.iter().map(|r| r.trace_id.clone()).collect()),
+        ids(first.iter().map(|r| r.trace_id.clone()).collect()),
+        "the first run's rows are the only rows"
+    );
+    // The harvest drift guard reads this count to tell whether harvest ran.
+    let recent = crate::receipts::count_kind_since(
+        &conn,
+        vault::receipts::ReceiptKind::Session,
+        &crate::receipts::hours_ago_iso(1),
+    )
+    .unwrap();
+    assert_eq!(recent as usize, first.len(), "every repeat is dated now");
+    for (old, new) in first.iter().zip(&second) {
+        assert_eq!(
+            store.read_rejection(&old.trace_id).unwrap().unwrap().trace,
+            old.trace_id
+        );
+        assert!(
+            store.read_rejection(&new.trace_id).unwrap().is_none(),
+            "no second rejection.yml"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reject_for_a_new_reason_gets_its_own_row() {
+    let staging = TempDir::new().unwrap();
+    let store = FsArtifactStore::new(staging.path(), StagingLayout::PerTrace);
+    let conn = crate::receipts::open_memory().unwrap();
+    let first = reject_plan().await.rejections;
+    let mut second = reject_plan().await.rejections;
+    second[0].record.reason = "another reason".to_string();
+
+    write_rejections(&store, &conn, &first).unwrap();
+    write_rejections(&store, &conn, &second).unwrap();
+
+    let rows = crate::receipts::query(&conn, &crate::receipts::Filter::default()).unwrap();
+    assert_eq!(rows.len(), first.len() + 1);
+    assert!(rows.iter().any(|r| r.trace_id == second[0].trace_id));
+}
+
 // ---- Watermark: rerun with unchanged catalog is a no-op.
 
 #[tokio::test]

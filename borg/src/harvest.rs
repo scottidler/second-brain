@@ -382,41 +382,61 @@ fn parse_rejection_to_outcome(rej: &ParseRejection) -> RejectionOutcome {
 /// Commit the reject artifacts: for each rejection, promote a `received`
 /// receipts row to `rejected` (`ReceiptStatus::Rejected`, `GateId::Selection`
 /// or `GateId::Parse`) and write its `rejection.yml`. Keyed by the
-/// selection-time (or parse-time) trace. Both writes are attempted per
-/// rejection; a failure on one is logged and does not abort the rest (a reject
-/// is bookkeeping, never a reason to lose the run).
+/// selection-time (or parse-time) trace.
+///
+/// clyde offers a declined session again on later runs. A session already
+/// rejected for the same reason keeps its row and trace, dated now, so the
+/// table holds one row per session and reason.
+///
+/// Both writes are attempted per rejection; a failure on one is logged and does
+/// not abort the rest (a reject is bookkeeping, never a reason to lose the run).
 pub fn write_rejections(store: &FsArtifactStore, conn: &Connection, rejections: &[RejectionOutcome]) -> Result<()> {
     log::debug!("harvest::write_rejections: count={}", rejections.len());
+    let mut known = receipts::harvest_rejects(conn)?;
+    let mut repeats = 0_usize;
     for rej in rejections {
         let raw_input = rej.record.source.clone().unwrap_or_else(|| rej.session_id.clone());
-        // received -> rejected: the row must exist in 'received' before
-        // mark_rejected can transition it (the state machine's guard).
-        if let Err(e) = receipts::record_received(
-            conn,
-            &rej.trace_id,
-            IngestMethod::Harvest,
-            ReceiptKind::Session,
-            &raw_input,
-        ) {
-            log::error!(
-                "harvest::write_rejections: record_received failed trace={}: {e:#}",
-                rej.trace_id
-            );
-            continue;
+        let key = (raw_input, rej.record.reason.clone());
+        let mut record = rej.record.clone();
+        if let Some(trace_id) = known.get(&key) {
+            repeats += 1;
+            record.trace = trace_id.clone();
+            if let Err(e) = receipts::touch_rejected(conn, trace_id) {
+                log::error!("harvest::write_rejections: touch_rejected failed trace={trace_id}: {e:#}");
+            }
+        } else {
+            // received -> rejected: the row must exist in 'received' before
+            // mark_rejected can transition it (the state machine's guard).
+            if let Err(e) =
+                receipts::record_received(conn, &rej.trace_id, IngestMethod::Harvest, ReceiptKind::Session, &key.0)
+            {
+                log::error!(
+                    "harvest::write_rejections: record_received failed trace={}: {e:#}",
+                    rej.trace_id
+                );
+                continue;
+            }
+            match receipts::mark_rejected(conn, &rej.trace_id, &rej.record.reason) {
+                Ok(_) => {
+                    known.insert(key, rej.trace_id.clone());
+                }
+                Err(e) => log::error!(
+                    "harvest::write_rejections: mark_rejected failed trace={}: {e:#}",
+                    rej.trace_id
+                ),
+            }
         }
-        if let Err(e) = receipts::mark_rejected(conn, &rej.trace_id, &rej.record.reason) {
-            log::error!(
-                "harvest::write_rejections: mark_rejected failed trace={}: {e:#}",
-                rej.trace_id
-            );
-        }
-        if let Err(e) = store.write_rejection(&rej.trace_id, &rej.record) {
+        if let Err(e) = store.write_rejection(&record.trace, &record) {
             log::error!(
                 "harvest::write_rejections: rejection.yml write failed trace={}: {e:#}",
-                rej.trace_id
+                record.trace
             );
         }
     }
+    log::info!(
+        "harvest::write_rejections: {} new, {repeats} already on record",
+        rejections.len() - repeats
+    );
     Ok(())
 }
 

@@ -22,6 +22,7 @@
 //! each other; SQLite serializes write transactions at the C level via
 //! `busy_timeout`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -716,6 +717,45 @@ pub fn mark_rejected(conn: &Connection, trace_id: &str, reason: &str) -> Result<
         .with_context(|| format!("Failed to mark rejected trace_id={trace_id}"))?;
     if rows == 0 {
         log::warn!("receipts::mark_rejected: trace_id={trace_id} not in 'received' state (already terminal)");
+    }
+    Ok(rows > 0)
+}
+
+/// Every harvest reject on record, `(raw_input, failure_reason)` -> `trace_id`
+/// (the newest row when there are several). Read once per run: a lookup per
+/// reject would scan every reject row each time.
+pub fn harvest_rejects(conn: &Connection) -> Result<HashMap<(String, String), String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT raw_input, COALESCE(failure_reason, ''), trace_id FROM receipts \
+             WHERE method=? AND status='rejected' ORDER BY received_at, rowid",
+        )
+        .context("harvest_rejects: prepare")?;
+    let rejects = stmt
+        .query_map(params![Method::Harvest.as_str()], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        })
+        .context("harvest_rejects: query")?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()
+        .context("harvest_rejects: read")?;
+    log::debug!("receipts::harvest_rejects: count={}", rejects.len());
+    Ok(rejects)
+}
+
+/// Date a `rejected` row now: harvest declined the same session for the same
+/// reason again. `received_at` moves because [`count_kind_since`] reads it to
+/// tell whether harvest ran.
+pub fn touch_rejected(conn: &Connection, trace_id: &str) -> Result<bool> {
+    log::debug!("receipts::touch_rejected: trace={trace_id}");
+    let now = now_iso8601();
+    let rows = conn
+        .execute(
+            "UPDATE receipts SET received_at=?, terminal_at=? WHERE trace_id=? AND status='rejected'",
+            params![now, now, trace_id],
+        )
+        .with_context(|| format!("Failed to touch rejected trace_id={trace_id}"))?;
+    if rows == 0 {
+        log::warn!("receipts::touch_rejected: trace_id={trace_id} is not a rejected row, no-op");
     }
     Ok(rows > 0)
 }
