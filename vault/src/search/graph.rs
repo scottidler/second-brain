@@ -14,6 +14,7 @@
 use eyre::Result;
 use rusqlite::params;
 
+use super::filter::TOMBSTONE_PATHS;
 use super::{SearchIndex, optional_row, warn_row};
 
 mod ppr;
@@ -705,10 +706,13 @@ impl SearchIndex {
 /// a filter value matches either the edge `kind` (e.g. "semantic", "fact") or,
 /// for typed edges, the `predicate` (e.g. "uses", "released-on"), so callers
 /// can target a relation directly. `None` or an empty list matches every kind.
+/// An edge to a merge tombstone is never returned, so a tombstone is neither
+/// reached nor walked through.
 fn neighbor_query(edge_kinds: Option<&[String]>) -> (String, Vec<String>) {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT src, dst, kind, weight, predicate FROM edges
-             WHERE (src = ?1 OR dst = ?1) AND weight >= ?2",
+             WHERE (src = ?1 OR dst = ?1) AND weight >= ?2
+               AND CASE WHEN src = ?1 THEN dst ELSE src END NOT IN ({TOMBSTONE_PATHS})"
     );
     let kinds: Vec<String> = edge_kinds.map(|k| k.to_vec()).unwrap_or_default();
     if !kinds.is_empty() {

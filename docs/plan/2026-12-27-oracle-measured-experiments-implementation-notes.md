@@ -244,3 +244,102 @@ configured             confirm   0.8551  0.8482  -0.0068  [-0.0443, +0.0259]   2
   {"break": "the share is over all pairs", "file": "oracle/src/eval/report.rs", "old": "self.relevant as f64 / n as f64", "new": "self.relevant as f64 / self.pairs as f64", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::report::tests::read_after_line_gives_the_share_the_judge_grades_relevant"]}
 ]
 ```
+
+## Phase 3: Tombstones out of retrieval, and the serve log
+
+### Design decisions
+- One tombstone set, one SQL fragment: `vault/src/search/filter.rs:TOMBSTONE_PATHS`. `search_filter`, `vector_filter` and `graph.rs:neighbor_query` all exclude it. `find_similar` runs through `search`.
+- A tombstone is not walked through either. `neighbor_query` drops the edge, so neither BFS nor PPR reaches notes behind it.
+- A new partial index, `idx_notes_tombstone`, serves the set. `ensure_superseded_by_column` creates it on open. Timings are below.
+- The serve log attaches only in `oracle::serve` and `oracle::call`: `oracle/src/lib.rs:live_serve_log`. `OracleMcpServer::new` has no log. So `sb oracle eval` and every test that builds a server cannot reach the live path.
+- `client` and `meta` come from one extractor: `oracle/src/server/caller.rs:Caller`. The MCP router fills it from `peer_info()` and `_meta`. `dispatch` always passes `Caller::cli()`. A peer with no `clientInfo` is `unknown`.
+- `ServeLog` opens the file on the first append. A failed open is tried again on the next append, with one WARN per lost row: `oracle/src/serve_log.rs:with_conn`.
+- `serve_log.rs:open` creates the file itself, mode 0600, before SQLite opens it. SQLite copies that mode to `-wal` and `-shm`. A file found with a wider mode is narrowed.
+- Opens are serialized inside a process. Closing any descriptor of a file drops all POSIX locks the process holds on it. The threaded test failed with `database is locked` until this was in.
+- `ts` is fixed-width UTC with milliseconds, so string order is time order. A row is stamped at append time.
+- `--gaps` takes the decile over the MCP searches in the window. A `cli` probe neither counts in it nor is listed: `serve_log/report.rs:report`.
+- The decile is nearest-rank: rank `ceil(n / 10)`, ties included. A window with one reranked search has that search in its lowest decile.
+- `--gaps` reads as: zero results, or (lowest decile and no later read). Each row names its reason, `zero-results` or `low-score-unread`.
+- A missing log is an error that names the path, exit 1. It is never an empty report.
+- `sb oracle log` parses `--since` with `borg::receipts::parse_since`, the parser of `sb borg log`.
+- Retention sweeps when a process opens the log, in the same transaction as the schema.
+- `note_read` records only a read that found its note, the same condition as `bump_access`.
+
+### Deviations
+- `latency_ms` is retrieval wall-clock only. The query transform (off by default) and any wait for the index mutex are not in it. `PipelineRun` carries the latency, as the doc says, and the transform runs before the pipeline.
+- `trace_block` moved from `server.rs` to `server/trace.rs`, unchanged. `server.rs` was 15 lines over the 1,500-line gate.
+- `oracle/AGENTS.md` got one module-map line for `serve_log.rs`, because `bin/agents-map` fails without it. The rest is Phase 4.
+- `remove_out_of_scope_embeddings` runs in the daemon's embed tick only, as the doc says. `sb cortex embed` does not call it.
+
+### Tradeoffs
+- `synchronous=NORMAL` vs SQLite's default `FULL`: no fsync per append. A power cut can lose the last rows, never the file.
+- The set as an uncorrelated subquery vs a join on `notes.superseded_by`: SQLite evaluates the subquery once per statement and reads no note row for it.
+- `list_notes`, `tag_search`, `recent_activity` and the other browse tools still list a tombstone. The doc names the retrieval primitives only.
+
+### Open questions
+- `sb/AGENTS.md` and `cortex/AGENTS.md` also need lines for `sb oracle log` and the tick's delete. Phase 4's list has neither file.
+- `--gaps` matches reads by pid. A pid reused by a later process could close an old gap. The doc defines it by pid, so it stays.
+
+### Evidence
+
+Timings on a `sqlite3 .backup` copy of the live index in scratch, ripr, 416 MB, 36,778 embedding rows, 1 tombstone. SQL only, Python `sqlite3`.
+
+| statement | before | with the filter, no index | with the filter and the index |
+|---|---|---|---|
+| vector candidate scan, median of 7 | 35.4 ms | 41.9 ms | 39.2 ms |
+| edge lookup, 200 busiest nodes | 73.2 ms | 918.4 ms | 82.9 ms |
+
+- Creating the index on that copy took 25 ms.
+- The delete removed 1 row on the first run and 0 on the second.
+- These ran with the index on `(path)`. It now covers `(path, superseded_by)`, which holds the same one row.
+- The 12-process test passed 12 of 12 runs. The threaded log tests passed 20 of 20, and the caller tests 15 of 15.
+- After the full test run, `~/.local/share/sb/oracle/serve-log.db` does not exist. No live file, vault note or config was written, and no LLM call was made.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "full-text search returns tombstones", "file": "vault/src/search/query.rs", "old": ".and_not_tombstone(\"n.path\")", "new": "", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::search_leaves_out_a_tombstone", "search::tests::tombstone::find_similar_leaves_out_a_tombstone"]},
+  {"break": "vector search returns tombstones", "file": "vault/src/search/vector.rs", "old": ".and_not_tombstone(\"e.note_path\")", "new": "", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::vectors::search_vector_leaves_out_a_tombstone_that_still_has_rows"]},
+  {"break": "graph edges reach tombstones", "file": "vault/src/search/graph.rs", "old": "CASE WHEN src = ?1 THEN dst ELSE src END NOT IN", "new": "'' NOT IN", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::expand_graph_neither_reaches_nor_crosses_a_tombstone", "search::tests::tombstone::personalized_pagerank_neither_scores_nor_crosses_a_tombstone"]},
+  {"break": "a NULL superseded_by reads as a tombstone", "file": "vault/src/search/filter.rs", "old": "SELECT path FROM notes WHERE superseded_by != ''\"", "new": "SELECT path FROM notes WHERE superseded_by IS NOT ''\"", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::a_null_superseded_by_is_not_a_tombstone"]},
+  {"break": "the index does not cover the set", "file": "vault/src/search/schema.rs", "old": "idx_notes_tombstone ON notes(path, superseded_by)", "new": "idx_notes_tombstone ON notes(path)", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::the_tombstone_set_is_read_from_its_partial_index"]},
+  {"break": "a direct read hides tombstones", "file": "vault/src/search/query.rs", "old": "FROM notes WHERE path = ?1\",\n            params![path],\n            NoteRow::from_row", "new": "FROM notes WHERE path = ?1 AND superseded_by = ''\",\n            params![path],\n            NoteRow::from_row", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::get_note_still_reads_a_tombstone"]},
+  {"break": "the delete covers one kind only", "file": "vault/src/search/vector.rs", "old": "DELETE FROM note_embeddings WHERE note_path IN ({TOMBSTONE_PATHS})", "new": "DELETE FROM note_embeddings WHERE note_path IN ({TOMBSTONE_PATHS}) AND kind = 'claim'", "run": "cargo test -p vault --features vec --lib tombstone", "tests": ["search::tests::tombstone::vectors::remove_out_of_scope_embeddings_drops_every_row_of_a_tombstone_only", "search::tests::tombstone::vectors::a_note_that_stops_being_a_tombstone_is_a_stale_target_again"]},
+  {"break": "rerank scores are not returned", "file": "vault/src/search/rerank.rs", "old": "    Ok(scored)\n", "new": "    Ok(scored.into_iter().map(|(p, _)| (p, 0.0)).collect())\n", "run": "cargo test -p vault --features vec --lib search::rerank::tests::rerank_paths", "tests": ["search::rerank::tests::rerank_paths_reorders_by_relevance"]},
+  {"break": "the embed tick skips the delete", "file": "cortex/src/embed.rs", "old": "if !stop.is_stopped() {\n        let removed", "new": "if stop.is_stopped() {\n        let removed", "run": "cargo test -p cortex --lib embed::tests::scope", "tests": ["embed::tests::scope::the_tick_drops_a_tombstones_rows_and_re_embeds_it_once_revived"]},
+  {"break": "full-text search returns tombstones to the tools", "file": "vault/src/search/query.rs", "old": ".and_not_tombstone(\"n.path\")", "new": "", "run": "cargo test -p oracle --lib tombstone", "tests": ["server::pipeline::tests::tombstone::no_explicit_mode_serves_a_tombstone", "server::pipeline::tests::tombstone::the_configured_pipeline_serves_no_tombstone_from_any_retriever", "server::pipeline::tests::tombstone::find_similar_serves_no_tombstone_and_note_read_still_does"]},
+  {"break": "vector search returns tombstones to the tools", "file": "vault/src/search/vector.rs", "old": ".and_not_tombstone(\"e.note_path\")", "new": "", "run": "cargo test -p oracle --lib tombstone", "tests": ["server::pipeline::tests::tombstone::no_explicit_mode_serves_a_tombstone", "server::pipeline::tests::tombstone::the_configured_pipeline_serves_no_tombstone_from_any_retriever"]},
+  {"break": "graph expansion returns tombstones to the tools", "file": "vault/src/search/graph.rs", "old": "CASE WHEN src = ?1 THEN dst ELSE src END NOT IN", "new": "'' NOT IN", "run": "cargo test -p oracle --lib tombstone", "tests": ["server::pipeline::tests::tombstone::no_explicit_mode_serves_a_tombstone", "server::pipeline::tests::tombstone::the_configured_pipeline_serves_no_tombstone_from_any_retriever"]},
+  {"break": "the top score is the worst candidate's", "file": "oracle/src/server/pipeline.rs", "old": "= scored.first() else", "new": "= scored.last() else", "run": "cargo test -p oracle --lib rerank_reorders_head", "tests": ["server::pipeline::tests::rerank_reorders_head_preserves_tail"]},
+  {"break": "results come back worst first", "file": "oracle/src/serve_log/report.rs", "old": "ORDER BY r.search_id, r.rank", "new": "ORDER BY r.search_id, r.rank DESC", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_search_and_a_read_round_trip_through_the_report"]},
+  {"break": "the file is world-readable", "file": "oracle/src/serve_log.rs", "old": "PRIVATE_MODE: u32 = 0o600", "new": "PRIVATE_MODE: u32 = 0o644", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::the_database_and_its_side_files_are_private", "serve_log::tests::an_existing_readable_file_is_made_private_on_open"]},
+  {"break": "no busy timeout", "file": "oracle/src/serve_log.rs", "old": "conn.busy_timeout(BUSY_TIMEOUT)?;", "new": "conn.busy_timeout(Duration::ZERO)?;", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::concurrent_writers_lose_no_rows"]},
+  {"break": "enabled: false is ignored", "file": "oracle/src/serve_log.rs", "old": "if !config.enabled {", "new": "if false {", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_disabled_log_is_none"]},
+  {"break": "the directory is never created", "file": "oracle/src/serve_log.rs", "old": "std::fs::create_dir_all(parent)", "new": "std::fs::metadata(parent).map(|_| ())", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_failed_open_is_an_error_and_the_next_append_tries_again"]},
+  {"break": "retention 0 sweeps and any other value does not", "file": "oracle/src/serve_log.rs", "old": "if retention_days == 0 {", "new": "if retention_days != 0 {", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::retention_sweeps_old_rows_and_their_results", "serve_log::tests::retention_zero_keeps_every_row"]},
+  {"break": "retention is capped at 30 days", "file": "oracle/src/serve_log.rs", "old": "chrono::Days::new(u64::from(retention_days))", "new": "chrono::Days::new(u64::from(retention_days.min(30)))", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_retention_longer_than_the_calendar_keeps_every_row"]},
+  {"break": "a missing log is not named", "file": "oracle/src/serve_log/report.rs", "old": "if !path.exists() {", "new": "if false {", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_missing_log_is_an_error_and_is_not_created"]},
+  {"break": "since is ignored", "file": "oracle/src/serve_log/report.rs", "old": "let from = since.as_deref().unwrap_or(\"\");", "new": "let from = \"\";", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::since_is_inclusive_and_rows_come_newest_first", "serve_log::tests::only_the_lowest_decile_of_top_scores_is_a_gap"]},
+  {"break": "gaps include the cli", "file": "oracle/src/serve_log/report.rs", "old": "searches.retain(|s| s.client != CLI_CLIENT);", "new": "searches.retain(|s| s.client != \"x\");", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_zero_result_search_is_a_gap_unless_the_cli_made_it", "serve_log::tests::a_cli_search_neither_is_a_gap_nor_moves_the_decile"]},
+  {"break": "the lowest fifth, not the lowest tenth", "file": "oracle/src/serve_log/report.rs", "old": "div_ceil(10)", "new": "div_ceil(5)", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::only_the_lowest_decile_of_top_scores_is_a_gap"]},
+  {"break": "a read never closes a gap", "file": "oracle/src/serve_log/report.rs", "old": "score <= cutoff && !read_after", "new": "score <= cutoff && (!read_after || read_after)", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::a_later_read_of_a_returned_path_by_the_same_process_closes_a_gap"]},
+  {"break": "another process's read closes a gap", "file": "oracle/src/serve_log/report.rs", "old": "r.pid == search.pid && r.ts >= search.ts && search.results.contains(&r.path)", "new": "r.ts >= search.ts && search.results.contains(&r.path)", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::an_unrelated_read_leaves_the_gap_open"]},
+  {"break": "an earlier read closes a gap", "file": "oracle/src/serve_log/report.rs", "old": "r.pid == search.pid && r.ts >= search.ts && search.results.contains(&r.path)", "new": "r.pid == search.pid && search.results.contains(&r.path)", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::an_unrelated_read_leaves_the_gap_open"]},
+  {"break": "a read of any path closes a gap", "file": "oracle/src/serve_log/report.rs", "old": "r.pid == search.pid && r.ts >= search.ts && search.results.contains(&r.path)", "new": "r.pid == search.pid && r.ts >= search.ts", "run": "cargo test -p oracle --lib serve_log::tests", "tests": ["serve_log::tests::an_unrelated_read_leaves_the_gap_open"]},
+  {"break": "the log is off by default", "file": "oracle/src/config.rs", "old": "            enabled: true,\n            retention_days: 0,", "new": "            enabled: false,\n            retention_days: 0,", "run": "cargo test -p oracle --lib config::tests::serve_log", "tests": ["config::tests::serve_log_defaults_on_and_keeps_every_row"]},
+  {"break": "an unknown serve-log key is accepted", "file": "oracle/src/config.rs", "old": "default, deny_unknown_fields)]\npub struct ServeLogConfig", "new": "default)]\npub struct ServeLogConfig", "run": "cargo test -p oracle --lib config::tests::serve_log", "tests": ["config::tests::serve_log_block_parses_and_refuses_unknown_keys"]},
+  {"break": "searches are not recorded", "file": "oracle/src/server.rs", "old": "        self.log_search(&caller, &req, mode_label, limit, &run);\n", "new": "        let _ = &caller;\n", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_dispatched_search_and_read_are_logged_as_the_cli", "server::caller::tests::a_call_over_mcp_is_logged_with_its_client_and_meta", "server::caller::tests::a_log_that_cannot_open_warns_and_the_calls_still_answer"]},
+  {"break": "a failed append is silent", "file": "oracle/src/server/caller.rs", "old": "warn!(\"serve log: read not recorded", "new": "tracing::debug!(\"serve log: read not recorded", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_log_that_cannot_open_warns_and_the_calls_still_answer"]},
+  {"break": "an MCP call is logged as the cli", "file": "oracle/src/server/caller.rs", "old": "Some(info) => info.client_info.name.clone()", "new": "Some(_) => CLI_CLIENT.to_string()", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_call_over_mcp_is_logged_with_its_client_and_meta"]},
+  {"break": "_meta is dropped", "file": "oracle/src/server/caller.rs", "old": "(!context.meta.0.is_empty())", "new": "(context.meta.0.is_empty())", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_call_over_mcp_is_logged_with_its_client_and_meta"]},
+  {"break": "a read of an absent note is recorded", "file": "oracle/src/server.rs", "old": "        match found {\n            Some(note) => {\n                self.log_read(&caller, &req.path);\n", "new": "        self.log_read(&caller, &req.path);\n        match found {\n            Some(note) => {\n", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_read_that_finds_no_note_is_not_logged"]},
+  {"break": "the top score is not recorded", "file": "oracle/src/server/caller.rs", "old": "rerank_top_score: run.rerank_top_score,", "new": "rerank_top_score: None,", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_reranked_run_logs_its_top_score_and_latency"]},
+  {"break": "the append holds the index", "file": "oracle/src/server/caller.rs", "old": "        let paths: Vec<String> = run", "new": "        let _held = self.db.lock();\n        let paths: Vec<String> = run", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::a_waiting_append_does_not_hold_the_index"]},
+  {"break": "a new server has a log", "file": "oracle/src/server.rs", "old": "            serve_log: None,\n", "new": "            serve_log: ServeLog::from_config(&Default::default(), \"/nonexistent/serve-log.db\".into()).map(std::sync::Arc::new),\n", "run": "cargo test -p oracle --lib server::caller", "tests": ["server::caller::tests::an_eval_style_call_records_nothing"]},
+  {"break": "--since ignores the clock", "file": "sb/src/cli/oracle.rs", "old": "borg::receipts::parse_since(raw, now)?", "new": "borg::receipts::parse_since(raw, now + chrono::Duration::days(1))?", "run": "cargo test -p sb --lib cli::oracle", "tests": ["cli::oracle::tests::since_resolves_to_an_instant_or_the_whole_log"]},
+  {"break": "sb oracle call attaches no log", "file": "oracle/src/lib.rs", "old": ".with_serve_log(serve_log)", "new": ".with_serve_log(serve_log.filter(|_| false))", "run": "cargo test -p sb --test serve_log", "tests": ["a_cli_call_is_logged_as_cli_and_shown_by_log", "since_bounds_the_window_and_refuses_garbage", "gaps_never_lists_a_cli_search", "concurrent_processes_lose_no_rows"]},
+  {"break": "only the process that creates the file can log", "file": "oracle/src/serve_log.rs", "old": "if e.kind() != std::io::ErrorKind::AlreadyExists", "new": "if e.kind() != std::io::ErrorKind::NotFound", "run": "cargo test -p sb --test serve_log", "tests": ["concurrent_processes_lose_no_rows"]},
+  {"break": "the kill switch is ignored", "file": "oracle/src/serve_log.rs", "old": "if !config.enabled {", "new": "if false {", "run": "cargo test -p sb --test serve_log", "tests": ["the_kill_switch_writes_no_file_and_log_says_so"]}
+]
+```

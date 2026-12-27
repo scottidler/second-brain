@@ -10,6 +10,8 @@ use vault::frontmatter::Frontmatter;
 use vault::note::Note;
 use vault::search::{BatchUpsert, Edge, EmbeddingKind, MockReranker, SearchIndex};
 
+mod tombstone;
+
 fn seed(db: &SearchIndex, path: &str, body: &str) {
     seed_tagged(db, path, body, &[]);
 }
@@ -62,7 +64,10 @@ fn rerank_reorders_head_preserves_tail() {
 
     let outcome = OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused, &reranker).expect("rerank");
     match outcome {
-        RerankOutcome::Reordered(paths) => {
+        RerankOutcome::Reordered(paths, top_score) => {
+            let best = reranker.score("query", &["query content"]).expect("score")[0];
+            assert_eq!(top_score, best, "the score of the best candidate, p1");
+            assert!(best > reranker.score("query", &["alpha content"]).expect("score")[0]);
             // Head [p0,p1] reranked: p1 (overlaps "query") outranks p0.
             // Tail [p2,p3] preserved in fused order.
             assert_eq!(
@@ -458,7 +463,13 @@ fn settle_one(over_budget: bool, streak: &AtomicU32, disabled: &AtomicBool) -> (
         OracleMcpServer::rerank_within_budget(&db, &rerank_cfg(2, u64::MAX), "query", fused, &MockReranker::new())
     }
     .expect("rerank");
-    settle_rerank_outcome(outcome, streak, disabled)
+    let settled = settle_rerank_outcome(outcome, streak, disabled);
+    assert_eq!(
+        settled.top_score.is_some(),
+        settled.run == RerankRun::Ran,
+        "a top score exists exactly when rerank ran"
+    );
+    (settled.paths, settled.run)
 }
 
 /// A projected batch over the budget keeps the fused order and reports
@@ -485,9 +496,9 @@ fn rerank_probe_error_latches_immediately() {
             .expect("rerank");
     let streak = AtomicU32::new(0);
     let disabled = AtomicBool::new(false);
-    let (paths, run) = settle_rerank_outcome(outcome, &streak, &disabled);
-    assert_eq!(paths, fused);
-    assert_eq!(run, RerankRun::Disabled);
+    let settled = settle_rerank_outcome(outcome, &streak, &disabled);
+    assert_eq!(settled.paths, fused);
+    assert_eq!(settled.run, RerankRun::Disabled);
     assert!(disabled.load(Ordering::Relaxed));
 }
 

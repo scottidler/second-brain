@@ -416,7 +416,9 @@ pub fn daemon_tick_with_model(
 /// One `max-chunks-per-tick` allowance is shared by every kind in run order
 /// (summary first, unless `carry` names a kind left waiting last tick). The
 /// tick ends when the stop flag is set, the allowance cannot fit the next
-/// note, or the backlog is empty.
+/// note, or the backlog is empty. Before any batch it deletes the rows of
+/// notes that left embedding scope
+/// (`SearchIndex::remove_out_of_scope_embeddings`), which no batch selects.
 fn embed_tick(
     index: &mut SearchIndex,
     model: &dyn EmbeddingModel,
@@ -434,6 +436,12 @@ fn embed_tick(
         "cortex::embed::embed_tick: kinds={kinds:?} max_chunks_per_tick={}",
         config.embed.max_chunks_per_tick
     );
+    if !stop.is_stopped() {
+        let removed = index.remove_out_of_scope_embeddings()?;
+        if removed > 0 {
+            log::info!("cortex::embed: removed {removed} embedding row(s) of merge tombstones");
+        }
+    }
     let mut allowance = ChunkAllowance::per_tick(config.embed.max_chunks_per_tick);
     let mut total = EmbedStats::default();
     carry.clear();

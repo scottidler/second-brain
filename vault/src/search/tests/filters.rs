@@ -66,7 +66,7 @@ fn search_filter_all_set_has_exact_sql_and_params() {
         "SELECT n.path, n.title, n.note_type, n.origin, n.status, n.date, n.tags, n.source, n.creator, n.body, n.summary, n.trace, n.ingested, n.trace_expires
              FROM notes n
              JOIN notes_fts f ON n.rowid = f.rowid
-             WHERE notes_fts MATCH ? AND (SELECT count(DISTINCT t.tag) FROM note_tags t WHERE t.path = n.path AND t.tag IN (?, ?)) = 2 AND n.note_type = ? AND n.status = ?"
+             WHERE notes_fts MATCH ? AND (SELECT count(DISTINCT t.tag) FROM note_tags t WHERE t.path = n.path AND t.tag IN (?, ?)) = 2 AND n.note_type = ? AND n.status = ? AND n.path NOT IN (SELECT path FROM notes WHERE superseded_by != '')"
     );
     assert_eq!(
         f.params,
@@ -175,7 +175,7 @@ fn vector_filter_all_set_has_exact_sql_and_params() {
         "SELECT e.note_path, e.embedding, e.dim, e.kind
              FROM note_embeddings e
              JOIN notes n ON n.path = e.note_path
-             WHERE e.model_version = ? AND EXISTS (SELECT 1 FROM note_tags t WHERE t.path = n.path AND t.tag IN (?, ?)) AND n.note_type = ? AND n.status = ?"
+             WHERE e.model_version = ? AND EXISTS (SELECT 1 FROM note_tags t WHERE t.path = n.path AND t.tag IN (?, ?)) AND n.note_type = ? AND n.status = ? AND e.note_path NOT IN (SELECT path FROM notes WHERE superseded_by != '')"
     );
     assert_eq!(
         f.params,

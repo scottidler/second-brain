@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use eyre::{Context, Result};
 use std::path::PathBuf;
@@ -55,6 +56,40 @@ pub enum Commands {
     /// or answerability (does a note answer what its source answered); or mine
     /// Scott's own past queries into a query set
     Eval(EvalArgs),
+
+    /// Show what oracle served: every recorded knowledge_search and note_read,
+    /// newest first
+    Log(LogArgs),
+}
+
+#[derive(Args)]
+pub struct LogArgs {
+    /// Start of the window (inclusive). Accepts a relative duration (5m, 2h,
+    /// 7d), an ISO-8601 datetime (2026-06-04T05:18:59Z), or a date
+    /// (2026-06-04). Default: the whole log
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Only searches that look unanswered: from an MCP client (never `sb oracle
+    /// call`), and either with zero results, or with a rerank top score in the
+    /// window's lowest decile and no later read of a returned note by the same
+    /// process
+    #[arg(long)]
+    pub gaps: bool,
+    /// Output format (default: yaml on a terminal, json when piped)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub format: Option<crate::cli::output::Format>,
+}
+
+/// The `--since` value as an instant, parsed by the parser `sb borg log` uses.
+fn since_instant(since: Option<&str>, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+    since
+        .map(|raw| {
+            let normalized = borg::receipts::parse_since(raw, now)?;
+            Ok(DateTime::parse_from_rfc3339(&normalized)
+                .with_context(|| format!("--since {raw:?} normalized to {normalized:?}"))?
+                .with_timezone(&Utc))
+        })
+        .transpose()
 }
 
 /// What `sb oracle eval` measures.
@@ -184,6 +219,10 @@ impl OracleCli {
                     let result = oracle::call(config, tool_name, json.as_deref()).await?;
                     print_call_result(&result)
                 }
+            }
+            Commands::Log(a) => {
+                let since = since_instant(a.since.as_deref(), Utc::now())?;
+                crate::cli::output::emit(&oracle::log(since, a.gaps)?, a.format)
             }
             Commands::Eval(a) => {
                 if let Some(out) = &a.mine_queries {

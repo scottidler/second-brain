@@ -112,9 +112,9 @@ pub trait Reranker: Send + Sync {
 }
 
 /// Reorder `(path, text)` candidates by descending rerank score, breaking ties
-/// by path ascending (deterministic). Pure over a [`Reranker`], so the reorder
+/// by path ascending (deterministic), each path with its score. Pure over a [`Reranker`], so the reorder
 /// behavior is unit-testable with [`MockReranker`] on any host.
-pub fn rerank_paths(reranker: &dyn Reranker, query: &str, items: &[(String, String)]) -> Result<Vec<String>> {
+pub fn rerank_paths(reranker: &dyn Reranker, query: &str, items: &[(String, String)]) -> Result<Vec<(String, f32)>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -129,7 +129,7 @@ pub fn rerank_paths(reranker: &dyn Reranker, query: &str, items: &[(String, Stri
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    Ok(scored.into_iter().map(|(p, _)| p).collect())
+    Ok(scored)
 }
 
 /// Project the wall-clock cost (ms) of reranking `n` pairs from a measured

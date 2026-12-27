@@ -331,3 +331,23 @@ fn graph_algorithm_defaults_to_bfs_and_parses_ppr_keys() {
         assert!(serde_yaml::from_str::<Config>(bad).is_err(), "{bad:?} must be rejected");
     }
 }
+
+/// No `serve-log:` block records every call and keeps every row.
+#[test]
+fn serve_log_defaults_on_and_keeps_every_row() {
+    for yaml in ["", "serve-log: {}"] {
+        let cfg: Config = serde_yaml::from_str(yaml).expect("loads");
+        assert!(cfg.serve_log.enabled, "{yaml:?}");
+        assert_eq!(cfg.serve_log.retention_days, 0, "{yaml:?}");
+    }
+    assert!(Config::default().serve_log.enabled);
+}
+
+#[test]
+fn serve_log_block_parses_and_refuses_unknown_keys() {
+    let cfg: Config = serde_yaml::from_str("serve-log: {enabled: false, retention-days: 30}").expect("loads");
+    assert!(!cfg.serve_log.enabled);
+    assert_eq!(cfg.serve_log.retention_days, 30);
+    let err = serde_yaml::from_str::<Config>("serve-log: {retention: 30}").expect_err("unknown key");
+    assert!(err.to_string().contains("unknown field `retention`"), "{err}");
+}

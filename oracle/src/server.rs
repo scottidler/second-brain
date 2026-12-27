@@ -1,6 +1,7 @@
 //! MCP server implementation for oracle
 
 use crate::config::Config;
+use crate::serve_log::ServeLog;
 use crate::tools::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Content, ServerCapabilities, ServerInfo};
@@ -13,7 +14,10 @@ use vault::ledger;
 use vault::schema::{Method, NoteType, Origin, Status};
 use vault::search::{NoteRow, SearchIndex, TopicNotes, TopicSnapshot, TopicStatus, TopicTag};
 
+mod caller;
 mod pipeline;
+mod trace;
+pub use caller::Caller;
 pub use pipeline::{PipelineRun, RerankRun};
 
 /// Default hops for graph-expansion modes when the caller omits `expand_hops`.
@@ -50,6 +54,8 @@ pub struct OracleMcpServer {
     query_embedder: Option<std::sync::Arc<dyn vault::embedding::EmbeddingModel>>,
     /// The CPU `config.inference.backend` resolves against, detected once.
     cpu: vault::cpu::CpuFeatures,
+    /// Where served calls are recorded. `None` records nothing.
+    serve_log: Option<std::sync::Arc<ServeLog>>,
 }
 
 impl OracleMcpServer {
@@ -69,7 +75,14 @@ impl OracleMcpServer {
             borg_config: None,
             query_embedder: None,
             cpu: vault::cpu::CpuFeatures::detect(),
+            serve_log: None,
         }
+    }
+
+    /// Record served calls in `log`. A new server has no log.
+    pub fn with_serve_log(mut self, log: Option<ServeLog>) -> Self {
+        self.serve_log = log.map(std::sync::Arc::new);
+        self
     }
 
     /// Embed queries with `embedder` instead of the production model.
@@ -109,17 +122,18 @@ impl OracleMcpServer {
         Self::tool_router().list_all()
     }
 
-    /// Dispatch a tool call directly, bypassing MCP transport.
+    /// Dispatch a tool call directly, bypassing MCP transport. The caller is
+    /// always [`Caller::cli`].
     pub async fn dispatch(&self, name: &str, args: serde_json::Value) -> Result<CallToolResult, McpError> {
         match name {
             "knowledge_search" => {
                 let req: KnowledgeSearchRequest =
                     serde_json::from_value(args).map_err(|e| Self::deser_err(name, &e))?;
-                self.knowledge_search(Parameters(req)).await
+                self.knowledge_search(Caller::cli(), Parameters(req)).await
             }
             "note_read" => {
                 let req: NoteReadRequest = serde_json::from_value(args).map_err(|e| Self::deser_err(name, &e))?;
-                self.note_read(Parameters(req)).await
+                self.note_read(Caller::cli(), Parameters(req)).await
             }
             "list_notes" => {
                 let req: ListNotesRequest = serde_json::from_value(args).map_err(|e| Self::deser_err(name, &e))?;
@@ -282,54 +296,6 @@ impl OracleMcpServer {
         Ok(())
     }
 
-    /// Build the `trace` block advertising staged-source availability.
-    ///
-    /// Pure echo + a calendar-date comparison; never reads borg config or the
-    /// filesystem, because oracle runs on hosts that hold no source archive.
-    /// Durability past the staging window is the daemon's `GET /trace/{id}`
-    /// `source-durable` answer, not this block's. Shapes (per the design's API section):
-    /// - no trace handle: `{ "available": false }` (other keys omitted)
-    /// - trace, no expires: `available:true`, ref/ingested, expires omitted,
-    ///   `within-window: null`
-    /// - trace + parseable expires: full block, `within-window` = today <= expires
-    /// - trace + unparseable expires: expires omitted, `within-window: null`,
-    ///   and a single `warn!` (never fails the response)
-    fn trace_block(note: &NoteRow) -> serde_json::Value {
-        if note.trace.is_empty() {
-            return json!({ "available": false });
-        }
-
-        let mut block = serde_json::Map::new();
-        block.insert("available".to_string(), json!(true));
-        block.insert("ref".to_string(), json!(note.trace));
-        if !note.ingested.is_empty() {
-            block.insert("ingested".to_string(), json!(note.ingested));
-        }
-
-        // `within-window`: null when no/unparseable expiry, else today <= expires
-        // on UTC calendar dates (matches the ledger's UTC-date convention).
-        let within_window = if note.trace_expires.is_empty() {
-            None
-        } else {
-            match chrono::NaiveDate::parse_from_str(&note.trace_expires, "%Y-%m-%d") {
-                Ok(expires) => {
-                    block.insert("expires".to_string(), json!(note.trace_expires));
-                    Some(chrono::Utc::now().date_naive() <= expires)
-                }
-                Err(e) => {
-                    warn!(
-                        "trace-expires '{}' on {} is unparseable, reporting within-window=null: {e}",
-                        note.trace_expires, note.path
-                    );
-                    None
-                }
-            }
-        };
-        block.insert("within-window".to_string(), json!(within_window));
-
-        serde_json::Value::Object(block)
-    }
-
     /// Format a NoteRow according to the requested detail level
     fn format_note(note: &NoteRow, detail_level: &DetailLevel) -> serde_json::Value {
         let metadata = json!({
@@ -388,12 +354,16 @@ impl OracleMcpServer {
     #[tool(
         description = "Search the vault's ingested knowledge. Omit mode (the common case) to run the operator-configured pipeline (vector-first by default, eval-best). Mode overrides force a single path: bm25 (FTS5 keyword search), vector (semantic, brute-force cosine over embeddings), or hybrid (BM25 + vector fused via RRF). Filter by tags (tags_mode: any or all), note type, or status. Control content verbosity with the detail parameter: metadata, tldr, summary, full. Returned notes carry a `trace` block; when present it advertises a handle to the verbatim staged source (e.g. a full transcript), so prefer that source over the lossy summary when exact wording matters. Oracle advertises the handle only and never returns or fetches staged-source content."
     )]
-    async fn knowledge_search(&self, params: Parameters<KnowledgeSearchRequest>) -> Result<CallToolResult, McpError> {
+    async fn knowledge_search(
+        &self,
+        caller: Caller,
+        params: Parameters<KnowledgeSearchRequest>,
+    ) -> Result<CallToolResult, McpError> {
         let req = params.0;
         if req.query.trim().is_empty() {
             return Err(Self::invalid("query is empty"));
         }
-        let detail_level = req.detail.unwrap_or(DetailLevel::Summary);
+        let detail_level = req.detail.clone().unwrap_or(DetailLevel::Summary);
         let limit = req.limit.unwrap_or(10);
 
         let tags = req.tags.as_deref();
@@ -419,23 +389,32 @@ impl OracleMcpServer {
         // rerank) is CPU-bound and synchronous; `block_in_place` tells tokio so
         // it can keep servicing other tasks on its worker pool instead of
         // wedging the whole runtime behind one slow query.
-        let notes = Self::block_in_place_compat(|| -> Result<Vec<NoteRow>, McpError> {
+        let run = Self::block_in_place_compat(|| -> Result<PipelineRun, McpError> {
             let db = self.db.lock().map_err(Self::err)?;
             match req.mode {
-                Some(mode) => self.run_search_mode(
-                    &db,
-                    mode,
-                    &req.query,
-                    tags,
-                    tags_all,
-                    note_type,
-                    status,
-                    limit,
-                    req.expand_hops.unwrap_or(DEFAULT_EXPAND_HOPS).min(MAX_EXPAND_HOPS),
-                    req.edge_kinds.as_deref(),
-                    req.min_edge_weight.unwrap_or(0.0),
-                ),
-                None => self.run_pipeline(
+                Some(mode) => {
+                    let started = std::time::Instant::now();
+                    let rows = self.run_search_mode(
+                        &db,
+                        mode,
+                        &req.query,
+                        tags,
+                        tags_all,
+                        note_type,
+                        status,
+                        limit,
+                        req.expand_hops.unwrap_or(DEFAULT_EXPAND_HOPS).min(MAX_EXPAND_HOPS),
+                        req.edge_kinds.as_deref(),
+                        req.min_edge_weight.unwrap_or(0.0),
+                    )?;
+                    Ok(PipelineRun {
+                        rows,
+                        rerank: RerankRun::Off,
+                        rerank_top_score: None,
+                        latency: started.elapsed(),
+                    })
+                }
+                None => self.run_pipeline_traced(
                     &db,
                     &self.config.retrieval,
                     &req.query,
@@ -450,8 +429,9 @@ impl OracleMcpServer {
         })?;
 
         let mode_label = req.mode.map(crate::eval::mode_label).unwrap_or("configured");
+        self.log_search(&caller, &req, mode_label, limit, &run);
 
-        let results: Vec<serde_json::Value> = notes.iter().map(|n| Self::format_note(n, &detail_level)).collect();
+        let results: Vec<serde_json::Value> = run.rows.iter().map(|n| Self::format_note(n, &detail_level)).collect();
 
         Ok(CallToolResult::success(vec![Content::json(json!({
             "count": results.len(),
@@ -464,19 +444,26 @@ impl OracleMcpServer {
     #[tool(
         description = "Read a specific note by its vault-relative path. Returns the note at the requested detail level: metadata, tldr, summary, or full. Returned notes carry a `trace` block; when present it advertises a handle to the verbatim staged source (e.g. a full transcript), so prefer that source over the lossy summary when exact wording matters. Oracle advertises the handle only and never returns or fetches staged-source content."
     )]
-    async fn note_read(&self, params: Parameters<NoteReadRequest>) -> Result<CallToolResult, McpError> {
+    async fn note_read(&self, caller: Caller, params: Parameters<NoteReadRequest>) -> Result<CallToolResult, McpError> {
         let req = params.0;
         let detail_level = req.detail.unwrap_or(DetailLevel::Full);
 
-        let db = self.db.lock().map_err(Self::err)?;
-        match db.get_note(&req.path).map_err(Self::err)? {
+        let found = {
+            let db = self.db.lock().map_err(Self::err)?;
+            let found = db.get_note(&req.path).map_err(Self::err)?;
+            // Explicit human-intent read - the only signal we count.
+            // knowledge_search does NOT bump; see the load-bearing
+            // regression test `knowledge_search_does_not_bump_access`.
+            if found.is_some()
+                && let Err(e) = db.bump_access(&req.path)
+            {
+                warn!(path = %req.path, error = %e, "bump_access failed");
+            }
+            found
+        };
+        match found {
             Some(note) => {
-                // Explicit human-intent read - the only signal we count.
-                // knowledge_search does NOT bump; see the load-bearing
-                // regression test `knowledge_search_does_not_bump_access`.
-                if let Err(e) = db.bump_access(&req.path) {
-                    warn!(path = %req.path, error = %e, "bump_access failed");
-                }
+                self.log_read(&caller, &req.path);
                 let result = Self::format_note(&note, &detail_level);
                 Ok(CallToolResult::success(vec![Content::json(&result)?]))
             }

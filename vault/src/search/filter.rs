@@ -6,6 +6,14 @@ use rusqlite::types::Value;
 
 use super::query::dedup_tags;
 
+/// The paths of every merge tombstone (a note with a non-empty
+/// `superseded-by`; a NULL column compares as "not a tombstone"). Every
+/// retrieval primitive excludes this set, and
+/// `SearchIndex::remove_out_of_scope_embeddings` deletes its vectors. The
+/// partial index `idx_notes_tombstone` serves it. Without the index each use is
+/// a scan of the notes table, and graph expansion uses it once per visited node.
+pub(crate) const TOMBSTONE_PATHS: &str = "SELECT path FROM notes WHERE superseded_by != ''";
+
 /// A SQL fragment under construction plus its bound parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Filter {
@@ -67,6 +75,13 @@ impl Filter {
             ));
         }
         self.params.extend(tags.into_iter().map(|t| Value::Text(t.clone())));
+        self
+    }
+
+    /// Leave out merge tombstones. `column` is a trusted literal holding a
+    /// `notes.path` value (`n.path`, `e.note_path`), never user input.
+    pub fn and_not_tombstone(mut self, column: &str) -> Self {
+        self.sql.push_str(&format!(" AND {column} NOT IN ({TOMBSTONE_PATHS})"));
         self
     }
 

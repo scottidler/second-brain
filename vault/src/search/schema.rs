@@ -712,6 +712,12 @@ impl super::SearchIndex {
                 .execute_batch("ALTER TABLE notes ADD COLUMN superseded_by TEXT DEFAULT '';")?;
         }
 
+        // The tombstone set (`filter::TOMBSTONE_PATHS`) is read by every
+        // retrieval query; the partial index holds only the tombstones.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_notes_tombstone ON notes(path, superseded_by) WHERE superseded_by != '';",
+        )?;
+
         Ok(())
     }
 

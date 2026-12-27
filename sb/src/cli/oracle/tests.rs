@@ -197,3 +197,16 @@ fn the_staged_source_reader_maps_borgs_staging_outcomes() {
     assert_eq!(reader.read("tr-swept"), SourceText::Expired);
     assert!(matches!(reader.read("tr-empty"), SourceText::Unreadable(_)));
 }
+
+#[test]
+fn since_resolves_to_an_instant_or_the_whole_log() {
+    let now: DateTime<Utc> = "2026-12-27T12:00:00Z".parse().unwrap();
+    let at = |s: &str| Some(s.parse::<DateTime<Utc>>().unwrap());
+    assert_eq!(since_instant(None, now).unwrap(), None);
+    assert_eq!(since_instant(Some("2h"), now).unwrap(), at("2026-12-27T10:00:00Z"));
+    assert_eq!(
+        since_instant(Some("2026-12-01"), now).unwrap(),
+        at("2026-12-01T00:00:00Z")
+    );
+    assert!(since_instant(Some("soon"), now).is_err());
+}

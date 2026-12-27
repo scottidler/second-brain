@@ -52,6 +52,30 @@ pub struct Config {
     /// Credentials for oracle's own fabric calls (the eval relevance judge).
     #[serde(default)]
     pub llm: LlmConfig,
+
+    /// The local record of what oracle served.
+    #[serde(default, rename = "serve-log")]
+    pub serve_log: ServeLogConfig,
+}
+
+/// The `serve-log:` block.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct ServeLogConfig {
+    /// Record every `knowledge_search` and `note_read`. False opens no file.
+    pub enabled: bool,
+    /// Rows older than this many days are deleted when a process opens the
+    /// log. 0 keeps every row.
+    pub retention_days: u32,
+}
+
+impl Default for ServeLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 0,
+        }
+    }
 }
 
 /// oracle's `llm:` block.
@@ -81,6 +105,7 @@ impl Default for Config {
             retrieval: RetrievalConfig::default(),
             inference: vault::embedding::InferenceConfig::default(),
             llm: LlmConfig::default(),
+            serve_log: ServeLogConfig::default(),
         }
     }
 }

@@ -21,7 +21,7 @@ use super::{optional_row, vector_hash, warn_row};
 use eyre::Result;
 use rusqlite::{TransactionBehavior, params};
 
-use super::filter::Filter;
+use super::filter::{Filter, TOMBSTONE_PATHS};
 use super::{KindOffsets, SearchIndex};
 use crate::schema::NoteType;
 
@@ -245,7 +245,7 @@ fn dot_product_from_bytes(query_vec: &[f32], stored: &[u8]) -> f32 {
 }
 
 /// `search_vector`'s candidate scan: rows for the active model, narrowed by the
-/// note-side filters.
+/// note-side filters, merge tombstones left out.
 pub(super) fn vector_filter(
     active_model: String,
     tags: Option<&[String]>,
@@ -263,6 +263,7 @@ pub(super) fn vector_filter(
     .and_tags("n", tags, tags_all)
     .and_eq("n.note_type", note_type)
     .and_eq("n.status", status)
+    .and_not_tombstone("e.note_path")
 }
 
 impl SearchIndex {
@@ -673,6 +674,23 @@ impl SearchIndex {
         Ok(DroppedKind { rows, sentinels })
     }
 
+    /// Delete the embedding rows, of every kind and model, of notes that left
+    /// embedding scope: merge tombstones. `stale_embedding_targets` never
+    /// returns a tombstone, so nothing else drops the rows a note had before it
+    /// was absorbed. No examined sentinel is written, so a note whose
+    /// `superseded-by` is removed is a stale target again on the next read.
+    /// One `BEGIN IMMEDIATE`; returns the rows removed.
+    pub fn remove_out_of_scope_embeddings(&mut self) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            &format!("DELETE FROM note_embeddings WHERE note_path IN ({TOMBSTONE_PATHS})"),
+            [],
+        )?;
+        tx.commit()?;
+        log::debug!("search::remove_out_of_scope_embeddings: removed={removed}");
+        Ok(removed)
+    }
+
     /// Update `embedding_config.active_model` and `active_dim` inside a
     /// single short transaction. Both rows must move together so oracle
     /// never sees a half-rolled-over config.
@@ -1041,6 +1059,17 @@ impl SearchIndex {
             .prepare("SELECT text FROM note_embeddings WHERE note_path = ?1 AND kind = ?2 ORDER BY chunk_index")?;
         let rows = stmt.query_map(params![note_path, kind.as_str()], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// Set the `notes.superseded_by` column for a test row: a survivor's stem
+    /// makes it a merge tombstone, `""` takes the tombstone away.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_test_superseded_by(&self, path: &str, survivor: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notes SET superseded_by = ?2 WHERE path = ?1",
+            params![path, survivor],
+        )?;
+        Ok(())
     }
 
     /// Set the `notes.title` column for a test row.

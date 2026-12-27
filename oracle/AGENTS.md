@@ -47,6 +47,7 @@ Defined as `#[tool]` methods on `OracleMcpServer` (`server.rs`); request types +
 - `tools.rs` — request types; `SearchMode` (Bm25/Vector/Hybrid/Graph/GraphHybrid); `DetailLevel` (from vault).
 - `vocab.rs` (+`vocab/`) — the canonical vocabulary: `vocabulary_path` (borg.yml `tags.canonical-path`, tilde-expanded; absent borg.yml or unset key -> `vault::paths::canonical_tags()`; present-but-unreadable/unparseable -> error, via `fs::metadata` kind), `load_canonical_tags(path) -> Result`, `resolve`.
 - `queue.rs` (+`queue/`) — `ingest_queue` client: `BorgView` (daemon address, auth-token and `tags.canonical-path` view of `borg.yml`), `load_view`, `fetch` (GET `/queue`, explicit timeout, errors name the address).
+- `serve_log.rs` (+`serve_log/`): the serve log, `ServeLog` (append side) and `report` (behind `sb oracle log`).
 - `channel.rs` (+`channel/`) — `channel_search` client: `fetch` (GET `/channels/search`) and `render` (`in-vault` marking).
 - `transform.rs` — query-transform stage (HyDE / multi-query); shells to `vault::fabric` (oracle owns the LLM call, `vault` stays LLM-free).
 - `config.rs` — vault root, db path, watcher + inbound-recompute config, and `RetrievalConfig` (the `retrieval:` pipeline); YAML load.

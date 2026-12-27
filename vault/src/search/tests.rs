@@ -6,6 +6,7 @@ mod group_b;
 mod index_mtime;
 mod legacy_oracle_guard;
 mod tags_facet;
+mod tombstone;
 mod trace;
 
 /// Helper: insert a test note directly into the DB

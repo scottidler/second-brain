@@ -15,6 +15,7 @@ pub mod channel;
 pub mod config;
 pub mod eval;
 pub mod queue;
+pub mod serve_log;
 pub mod server;
 pub mod tools;
 pub mod transform;
@@ -48,7 +49,7 @@ pub async fn serve(config: Config) -> Result<()> {
     );
 
     tracing::info!("Starting MCP server on stdio transport");
-    let server = server::OracleMcpServer::new(config.clone(), db);
+    let server = server::OracleMcpServer::new(config.clone(), db).with_serve_log(live_serve_log(&config));
 
     if config.watcher.enabled {
         let watcher_config = WatcherConfig {
@@ -136,6 +137,19 @@ pub async fn serve(config: Config) -> Result<()> {
     Ok(())
 }
 
+/// The serve log at its real path, or `None` when config turns it off. Only the
+/// two entry points that serve a caller (`serve`, `call`) attach it, so the eval
+/// harness and the unit tests, which build a bare server, cannot write to it.
+fn live_serve_log(config: &Config) -> Option<serve_log::ServeLog> {
+    serve_log::ServeLog::from_config(&config.serve_log, vault::paths::oracle_serve_log_path())
+}
+
+/// What the serve log holds since `since`, or with `gaps` only the MCP searches
+/// that look unanswered. Caller formats the report.
+pub fn log(since: Option<chrono::DateTime<chrono::Utc>>, gaps: bool) -> Result<serve_log::LogReport> {
+    serve_log::report(&vault::paths::oracle_serve_log_path(), since, gaps)
+}
+
 /// Reindex the vault and return the IndexStats. Caller formats the report.
 /// When `force` is true the mtime gate is bypassed so every note is rewritten
 /// (needed to backfill additive columns across the whole back-catalogue).
@@ -152,7 +166,8 @@ pub async fn call(config: Config, tool: &str, args_json: Option<&str>) -> Result
     let vault_root = config.vault_root().context("Failed to resolve vault root")?;
     db.index_vault(&vault_root).context("Failed to index vault")?;
 
-    let server = server::OracleMcpServer::new(config, db);
+    let serve_log = live_serve_log(&config);
+    let server = server::OracleMcpServer::new(config, db).with_serve_log(serve_log);
 
     let args: serde_json::Value = match args_json {
         Some(json) => serde_json::from_str(json).context("invalid JSON arguments")?,

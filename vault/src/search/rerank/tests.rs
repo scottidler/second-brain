@@ -13,10 +13,19 @@ fn rerank_paths_reorders_by_relevance() {
         ("notes/on-topic.md".to_string(), "rust async runtime tokio".to_string()),
     ];
     let ranked = rerank_paths(&reranker, "rust async tokio", &items).expect("rerank");
+    let paths: Vec<&str> = ranked.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
-        ranked,
-        vec!["notes/on-topic.md".to_string(), "notes/off-topic.md".to_string()],
+        paths,
+        ["notes/on-topic.md", "notes/off-topic.md"],
         "the relevant doc must be reranked to the top"
+    );
+    let scores = reranker
+        .score("rust async tokio", &[&items[1].1, &items[0].1])
+        .expect("score");
+    assert_eq!(
+        ranked.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+        scores,
+        "each path carries its own score"
     );
 }
 
@@ -37,7 +46,8 @@ fn rerank_paths_ties_break_by_path() {
         ("notes/a.md".to_string(), "unrelated".to_string()),
     ];
     let ranked = rerank_paths(&reranker, "zzz", &items).expect("rerank");
-    assert_eq!(ranked, vec!["notes/a.md".to_string(), "notes/b.md".to_string()]);
+    let paths: Vec<&str> = ranked.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, ["notes/a.md", "notes/b.md"]);
 }
 
 /// The latency-budget projection is LINEAR in `n` (no thread division): the

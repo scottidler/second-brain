@@ -11,7 +11,8 @@ pub(crate) fn dedup_tags(tags: &[String]) -> Vec<&String> {
 }
 
 impl super::SearchIndex {
-    /// Full-text search across notes
+    /// Full-text search across notes. Merge tombstones never match, here or in
+    /// [`find_similar`](Self::find_similar), which runs through this query.
     pub fn search(
         &self,
         query: &str,
@@ -257,6 +258,7 @@ pub(super) fn search_filter(
         .and_tags("n", tags, tags_all)
         .and_eq("n.note_type", note_type)
         .and_eq("n.status", status)
+        .and_not_tombstone("n.path")
 }
 
 /// `list_notes`'s statement up to (not including) `ORDER BY`/`LIMIT`.

@@ -16,6 +16,7 @@ use vault::search::{BatchUpsert, EmbeddingKind, SearchIndex};
 mod archive;
 mod chunking;
 mod recipe;
+mod scope;
 
 /// Build a minimal vault structure on disk with one note that has a
 /// `## Summary` body section.

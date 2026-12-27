@@ -175,6 +175,13 @@ fn oracle_paths_land_under_the_sb_data_namespace() {
         cache.display()
     );
     assert_eq!(db.parent(), cache.parent());
+    let serve_log = oracle_serve_log_path();
+    assert!(
+        serve_log.ends_with("sb/oracle/serve-log.db"),
+        "oracle_serve_log_path() = {}",
+        serve_log.display()
+    );
+    assert_eq!(db.parent(), serve_log.parent());
 
     let legacy = legacy_oracle_dir();
     assert!(legacy.ends_with("oracle"), "legacy_oracle_dir() = {}", legacy.display());
