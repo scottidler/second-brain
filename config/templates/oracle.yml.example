@@ -123,6 +123,16 @@ retrieval:
     stub: true            # drop low-content notes (cortex quality = low)
     min-body-chars: 0     # 0 = off; >0 drops notes with shorter bodies
 
+# Serve log: one row per knowledge_search and per note_read that found its note,
+# from `sb oracle serve` and `sb oracle call`, read back with `sb oracle log`
+# (`--gaps` lists the searches that look unanswered). `sb oracle eval` adds no
+# rows and ranking never reads it. The file is fixed at
+# ~/.local/share/sb/oracle/serve-log.db (mode 0600) and holds every query
+# verbatim. Read at process start: restart a running server after a change.
+serve-log:
+  enabled: true         # false = kill switch: no file is opened, nothing recorded
+  retention-days: 0     # 0 keeps every row; >0 deletes older rows when a process opens the log
+
 # Credentials for the `sb oracle eval` relevance judge (a fabric call). Each
 # vendor maps to the env var (or file) holding its key, exported under
 # fabric's own name (ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY) on the

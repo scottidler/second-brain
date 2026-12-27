@@ -343,3 +343,31 @@ Timings on a `sqlite3 .backup` copy of the live index in scratch, ripr, 416 MB, 
   {"break": "the kill switch is ignored", "file": "oracle/src/serve_log.rs", "old": "if !config.enabled {", "new": "if false {", "run": "cargo test -p sb --test serve_log", "tests": ["the_kill_switch_writes_no_file_and_log_says_so"]}
 ]
 ```
+
+## Phase 4: Release 1
+
+### Design decisions
+- The template's `serve-log:` block sets the two keys to their `ServeLogConfig` defaults: `config/templates/oracle.yml.example`. No key for a later phase is added.
+- The durable docs say what "retrieval primitive" covers: `search`, `search_vector` and the graph's `neighbor_query`. `note_read` and the browse tools still return a tombstone: `oracle/AGENTS.md`, `vault/src/search/AGENTS.md`.
+- Only the docs bullet of the phase was done here. `bump release` and `otto deploy` belong to the parent session.
+
+### Deviations
+- `sb/AGENTS.md` (`sb oracle log`) and `cortex/AGENTS.md` (the embed tick's delete) were updated too. The doc's Phase 4 list names neither.
+- Release success criteria, all UNVERIFIED here, for the parent to check after the deploy:
+  - `sb --version` on ripr prints the released version.
+  - A live `knowledge_search` adds one row to `serve-log.db`.
+  - The live count of embedding rows on tombstoned notes is 0.
+
+### Tradeoffs
+- The stratum tags, gain shares and miner labels get a short paragraph in root `CLAUDE.md` and no new text in `oracle/AGENTS.md`: Phases 1 and 2 already wrote them there.
+
+### Open questions
+- None.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "the template carries a key serve-log refuses", "file": "config/templates/oracle.yml.example", "old": "  retention-days: 0     # 0 keeps", "new": "  retention: 0     # 0 keeps", "run": "cargo test -p sb --lib oracle_template", "tests": ["cli::bootstrap::tests::oracle_template_parses_as_typed_config"]}
+]
+```
