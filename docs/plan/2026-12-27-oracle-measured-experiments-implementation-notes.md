@@ -446,3 +446,98 @@ configured             0.7507   0.1366       -  0.0002  0.0000  0.0070  0.0159  
 ### Tests proven to fail
 
 Documentation only. No test was added.
+
+## Phase 6: Rerank extra candidates, graph source
+
+### Selection rule, written before the sweep
+- Eight arms, each against today's defaults on the tune queries only: `substitute | additive`, `n` 5 and 10, `wikilink | wikilink + semantic`.
+- The pick is the arm with the highest tune delta of nDCG@10 on `configured`. CIs, strata, other targets and tune latency do not enter the pick.
+- Arms equal to four decimals: `substitute` before `additive`, then the smaller `n`, then `wikilink` alone.
+- The pick goes to confirm even if its tune delta is zero or negative, so the phase has a verdict. No other arm is read on confirm.
+
+### Design decisions
+- The seam is `oracle/src/server/pipeline/extra.rs`. `extra_candidates` asks each enabled source for a ranked proposal and a mode. `RerankInput::plan` is pure: it takes the fused list and the proposals, and returns what rerank scores and what follows it. The second source needs one more block in `extra_candidates` and its own config struct.
+- Substitutes take unused slots of `input-k` first, then displace the last fused ranks. With a full head this is exactly the doc's rule. With a short head (a filtered query) nothing is displaced while there is room.
+- Substitutes are capped at `input-k` in total, so the pair count cannot grow however large `n` is.
+- A proposed note that sits in the fused tail (possible when `limit` is above `input-k`) moves into the rerank input. It is not repeated in the tail.
+- The graph source uses the `ppr-*` and `min-edge-weight` keys of `retrieval.methods.graph`, whether or not that method is on: `oracle/src/config.rs:GraphExtra`.
+- `ppr_graph_paths` takes a maximum and stops there. Without it, every note PPR scored is read from SQLite to keep 5 or 10.
+- Sources run after the latch check and the model load, so a latched-off process pays nothing for them.
+- `extra` is a closed config block. `extra.bm25` fails the load until its source exists.
+
+### Deviations
+- The doc puts the seam in `rerank_within_budget`. That function has no filters and no server, so the sources are asked one level up, in `maybe_rerank`, and passed in as `extras`. Same effect.
+- An over-budget query has already paid for its PPR when the probe rejects it. The pair count the probe projects includes the extras.
+- `OracleMcpServer` has a second test seam, `with_reranker`, like `with_query_embedder`. Without it no test can run extras through the whole pipeline.
+
+### Tradeoffs
+- The sweep judged through a scratch `fabric` wrapper that answers an identical prompt once and forwards everything else to the real `fabric`, vs grading a union first. Eight arms ran four at a time and no grade was bought twice.
+- The confirm run used the whole 342-query set vs the confirm half only: it also repeats the tune row, which matches the sweep to four decimals.
+
+### Open questions
+- None.
+
+### Evidence
+
+Arms ran on copies of the Phase 5 snapshot (sha256 `262f0531...171d0d`) and its cache, `latency-budget-ms: 60000` in both arms, a release build of this phase's code. Judge pin read right before every run: `Model: claude-sonnet-5`. `$P6` = `/media/saidler/4tb/claude-tmp/claude-1000/s/016336041387/scratchpad/phase6`.
+
+**Tune sweep**, `configured`, 191 tune queries, a scratch file with no confirm query. Every arm exited 0 with 0 unjudged, 0 WARN or ERROR lines, and rerank ran 191/191 on both sides. The last three columns are the tune delta per stratum.
+
+| mode | n | edge kinds | nDCG A | nDCG B | delta | 95% CI | paired n | MDD | article | session | youtube |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| substitute | 5 | wikilink | 0.8238 | 0.8260 | +0.0022 | [-0.0077, +0.0118] | 161 | 0.0139 | -0.0002 | -0.0021 | +0.0001 |
+| substitute | 5 | wikilink + semantic | 0.8182 | 0.8235 | +0.0053 | [-0.0066, +0.0184] | 161 | 0.0178 | +0.0095 | +0.0036 | +0.0000 |
+| substitute | 10 | wikilink | 0.8170 | 0.8202 | +0.0031 | [-0.0094, +0.0151] | 161 | 0.0177 | -0.0034 | -0.0058 | +0.0027 |
+| substitute | 10 | wikilink + semantic | 0.8083 | 0.8201 | +0.0118 | [-0.0028, +0.0273] | 161 | 0.0215 | +0.0106 | +0.0083 | +0.0065 |
+| additive | 5 | wikilink | 0.8393 | 0.8409 | +0.0016 | [-0.0035, +0.0072] | 159 | 0.0077 | +0.0009 | -0.0000 | +0.0060 |
+| additive | 5 | wikilink + semantic | 0.8276 | 0.8312 | +0.0036 | [-0.0057, +0.0145] | 160 | 0.0149 | +0.0104 | -0.0006 | +0.0057 |
+| additive | 10 | wikilink | 0.8364 | 0.8347 | -0.0016 | [-0.0086, +0.0054] | 159 | 0.0101 | -0.0031 | -0.0037 | +0.0052 |
+| additive | 10 | wikilink + semantic | 0.8210 | 0.8305 | +0.0095 | [-0.0014, +0.0220] | 160 | 0.0169 | +0.0156 | +0.0144 | +0.0116 |
+
+- nDCG A differs between rows because each pair is scored on its own pool.
+- Latency is not listed: four arms shared the host, so it means nothing.
+- Pick by the rule above: `substitute`, `n: 10`, `wikilink + semantic`, +0.0118. The next best is `additive`, `n: 10`, same edges, at +0.0095. Adding `semantic` beat `wikilink` alone in all four pairs.
+
+**Confirm run** of the pick, 342 queries, `--latency-budget-ms 1500`, alone on the host, 14:49:06 to 15:12:36 PST, exit 0. `judgments: 8051 total, 0 from truncated bodies`, 0 unjudged. `configured rerank: arm A ran 342/342, arm B ran 342/342`.
+
+```
+target                 split     nDCG A  nDCG B    delta              95% CI    n          MDD     p95 A     p95 B   verdict
+configured             tune      0.8083  0.8201  +0.0118  [-0.0028, +0.0273]  161       0.0215     793.5     898.5   hold
+configured             confirm   0.8093  0.8194  +0.0102  [-0.0050, +0.0249]  133       0.0212     785.2     879.0   hold
+configured             tune      0.8582  0.8688  +0.0106  [-0.0050, +0.0267]   49       0.0225     799.5     921.8   hold   stratum article
+configured             confirm   0.8441  0.8498  +0.0057  [-0.0143, +0.0245]   55       0.0281     779.3     900.8   hold   stratum article
+configured             tune      0.8641  0.8725  +0.0083  [-0.0270, +0.0409]   40       0.0485     843.7     893.7   hold   stratum session
+configured             confirm   0.8313  0.8373  +0.0060  [-0.0215, +0.0304]   41       0.0377     789.0     861.2   hold   stratum session
+configured             tune      0.8647  0.8711  +0.0065  [-0.0083, +0.0214]   94       0.0214     801.1     921.8   hold   stratum youtube
+configured             confirm   0.8373  0.8438  +0.0066  [-0.0090, +0.0219]   87       0.0223     779.3     886.4   hold   stratum youtube
+```
+
+- **Verdict: `hold`.** Confirm delta +0.0102, 95% CI [-0.0050, +0.0249], n 133, p95 879.0 ms against 1500 ms. The CI lower bound is not above 0. The default stays off.
+- The other six targets have a delta of exactly 0 on both splits. They do not read this config.
+- The pick is `substitute` and does not ship, so the live-budget run for `additive` was not needed.
+- p95 rose 94 ms on confirm (785.2 to 879.0) at the same pair count, which is the cost of PPR plus noise. Another job on the host pushed the load average from about 6 to a peak of 43 (64 cores) for some minutes while arm B ran, so arm B's p95 is if anything too high.
+- The confirm split decides five verdicts in this doc, so the chance of one false `ship` is higher than for one test.
+
+**Judge calls**: 398 new, 265 in the sweep and 133 in the confirm run. Default-judge rows went from 16,547 to 16,945. The grown cache, where Phase 7 starts, is `$P6/eval-cache-final.db` (43,309 rows over all judges).
+
+**Live state**: no live index, config, vault file or daemon was changed. The query set's sha256 is the same before and after.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "an off source still proposes", "file": "oracle/src/server/pipeline/extra.rs", "old": "if graph.enabled && !head.is_empty() {", "new": "if !head.is_empty() {", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::rankings_are_bit_identical_with_every_source_off", "server::pipeline::tests::extra::a_graph_only_note_reaches_the_top_10_at_fused_graph_weight_zero"]},
+  {"break": "the graph source never proposes", "file": "oracle/src/server/pipeline/extra.rs", "old": "if graph.enabled && !head.is_empty() {", "new": "if graph.enabled && head.is_empty() {", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_graph_only_note_reaches_the_top_10_at_fused_graph_weight_zero", "server::pipeline::tests::extra::substitute_keeps_the_pair_count_and_additive_grows_it", "server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_extras", "server::pipeline::tests::extra::the_graph_source_proposes_its_best_n_over_its_own_edge_kinds"]},
+  {"break": "substitutes displace nothing", "file": "oracle/src/server/pipeline/extra.rs", "old": "head.len().min(input_k - substituted)", "new": "head.len()", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::substitute_keeps_the_pair_count_and_additive_grows_it", "server::pipeline::tests::extra::displaced_notes_follow_the_reranked_list_in_fused_order", "server::pipeline::tests::extra::a_later_source_follows_the_earlier_and_adds_no_duplicate", "server::pipeline::tests::extra::substitutes_fill_free_slots_first_and_never_exceed_input_k"]},
+  {"break": "the displaced notes and the tail are lost", "file": "oracle/src/server/pipeline.rs", "old": ".chain(input.rest)", "new": ".chain(Vec::<String>::new())", "run": "cargo test -p oracle --lib pipeline::tests", "tests": ["server::pipeline::tests::extra::displaced_notes_follow_the_reranked_list_in_fused_order", "server::pipeline::tests::extra::rankings_are_bit_identical_with_every_source_off", "server::pipeline::tests::rerank_reorders_head_preserves_tail"]},
+  {"break": "an over-budget query returns the extras", "file": "oracle/src/server/pipeline.rs", "old": "RerankOutcome::OverBudget(fused_paths)", "new": "RerankOutcome::OverBudget(input.scored)", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_list_that_is_not_reranked_holds_no_extras"]},
+  {"break": "a failed probe returns the extras", "file": "oracle/src/server/pipeline.rs", "old": "RerankOutcome::Disable(fused_paths)", "new": "RerankOutcome::Disable(input.scored)", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_list_that_is_not_reranked_holds_no_extras"]},
+  {"break": "extras ignore the caller's filters", "file": "oracle/src/server/pipeline.rs", "old": "self.extra_candidates(db, cfg, &fused_paths, tags, tags_all, note_type, status)", "new": "self.extra_candidates(db, cfg, &fused_paths, tags.filter(|_| false), tags_all, note_type.filter(|_| false), status.filter(|_| false))", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_extras"]},
+  {"break": "graph edges reach tombstones", "file": "vault/src/search/graph.rs", "old": "CASE WHEN src = ?1 THEN dst ELSE src END NOT IN", "new": "'' NOT IN", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_extras"]},
+  {"break": "the source ignores its edge kinds", "file": "oracle/src/server/pipeline/extra.rs", "old": "Some(&graph.edge_kinds)", "new": "None", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_graph_source_proposes_its_best_n_over_its_own_edge_kinds"]},
+  {"break": "the source proposes one too many", "file": "oracle/src/server/pipeline.rs", "old": "if graph_paths.len() == max {", "new": "if graph_paths.len() > max {", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_graph_source_proposes_its_best_n_over_its_own_edge_kinds"]},
+  {"break": "a promoted tail note appears twice", "file": "oracle/src/server/pipeline/extra.rs", "old": "!claimed.contains(p.as_str())", "new": "!p.is_empty()", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_later_source_follows_the_earlier_and_adds_no_duplicate"]},
+  {"break": "the graph source is on by default", "file": "oracle/src/config.rs", "old": "            enabled: false,\n            n: 10,", "new": "            enabled: true,\n            n: 10,", "run": "cargo test -p oracle --lib config::tests::rerank_extra", "tests": ["config::tests::rerank_extra_graph_defaults_off_and_parses"]},
+  {"break": "an unknown key of the source is accepted", "file": "oracle/src/config.rs", "old": "default, deny_unknown_fields)]\npub struct GraphExtra", "new": "default)]\npub struct GraphExtra", "run": "cargo test -p oracle --lib config::tests::rerank_extra", "tests": ["config::tests::rerank_extra_graph_defaults_off_and_parses"]}
+]
+```

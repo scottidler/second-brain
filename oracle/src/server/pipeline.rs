@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use vault::search::{NoteRow, Reranker, SearchIndex, fts_natural_query};
 
+mod extra;
+use extra::{ExtraCandidates, RerankInput};
+
 /// Whether the rerank stage ran for one pipeline call. `sb oracle eval`
 /// reports it per target, so a rerank-on run whose stage was latched off is
 /// never scored as "rerank on".
@@ -270,6 +273,7 @@ impl OracleMcpServer {
     /// (`1/(rank+1)`, the same weight BFS gives its seeds), then the non-seed
     /// notes by PPR score, filtered to the schema filters. Seeds are left out
     /// as in BFS, so the graph list only adds notes the seeds did not hold.
+    /// Stops at `max` notes, so no more of them are read than are returned.
     #[allow(clippy::too_many_arguments)]
     fn ppr_graph_paths(
         &self,
@@ -282,6 +286,7 @@ impl OracleMcpServer {
         edge_kinds: Option<&[String]>,
         min_weight: f32,
         params: &vault::search::PprParams,
+        max: usize,
     ) -> Result<Vec<String>, McpError> {
         let seeds: Vec<(String, f64)> = seed_paths
             .iter()
@@ -300,6 +305,9 @@ impl OracleMcpServer {
         let seed_set: std::collections::HashSet<&str> = seed_paths.iter().map(|p| p.as_str()).collect();
         let mut graph_paths: Vec<String> = Vec::new();
         for (path, _) in ppr.scores {
+            if graph_paths.len() == max {
+                break;
+            }
             if !seed_set.contains(path.as_str())
                 && Self::note_matches_filters(db, &path, tags, tags_all, note_type, status)?
             {
@@ -546,6 +554,7 @@ impl OracleMcpServer {
             bm25 = cfg.methods.bm25.enabled,
             graph = cfg.methods.graph.enabled,
             rerank = cfg.rerank.enabled,
+            extra_graph = cfg.rerank.extra.graph.enabled,
             transform = cfg.query_transform.enabled,
             limit,
             "run_pipeline"
@@ -635,9 +644,9 @@ impl OracleMcpServer {
                 .collect();
 
         // Stage 4 - rerank (cross-encoder): reorder the top `input_k` fused
-        // candidates, latency-budgeted with a fail-open probe.
+        // candidates and any extra ones, latency-budgeted with a fail-open probe.
         let reranked = if cfg.rerank.enabled {
-            self.maybe_rerank(db, &cfg.rerank, query, fused_paths)?
+            self.maybe_rerank(db, cfg, query, fused_paths, tags, tags_all, note_type, status)?
         } else {
             Reranked::unscored(fused_paths, RerankRun::Off)
         };
@@ -742,6 +751,7 @@ impl OracleMcpServer {
                 Some(&graph.edge_kinds),
                 graph.min_edge_weight,
                 &graph.ppr_params(),
+                usize::MAX,
             )?,
         };
         g.truncate(retrieval_depth(cfg.methods.graph.top_k, limit) as usize);
@@ -759,40 +769,51 @@ impl OracleMcpServer {
     /// over-budget queries latch the stage off for the process; a
     /// within-budget query resets the streak. A model-load failure or a probe
     /// scoring error latches it off immediately. Reranks only the head; the
-    /// tail beyond `input_k` keeps its fused order. Returns the list and what
-    /// the stage did.
+    /// tail beyond `input_k` keeps its fused order. The enabled sources of
+    /// `rerank.extra` add candidates to the head, under the caller's filters.
+    /// Returns the list and what the stage did.
+    #[allow(clippy::too_many_arguments)]
     fn maybe_rerank(
         &self,
         db: &SearchIndex,
-        cfg: &RerankConfig,
+        cfg: &RetrievalConfig,
         query: &str,
         fused_paths: Vec<String>,
+        tags: Option<&[String]>,
+        tags_all: bool,
+        note_type: Option<&str>,
+        status: Option<&str>,
     ) -> Result<Reranked, McpError> {
         // Once latched (model load failed, probe errored, or the over-budget
         // streak hit the threshold), stay off so every subsequent query does
         // not re-pay the probe.
         static RERANK_DISABLED: AtomicBool = AtomicBool::new(false);
         static RERANK_OVER_BUDGET_STREAK: AtomicU32 = AtomicU32::new(0);
-        if RERANK_DISABLED.load(Ordering::Relaxed) {
-            return Ok(Reranked::unscored(fused_paths, RerankRun::Disabled));
-        }
-
-        // Load the production cross-encoder. Injected into the testable core
-        // below so the head/tail split, probe, and budget branch are unit-
-        // testable with `MockReranker` without a model load.
-        let reranker = match vault::search::get_or_load_reranker(&cfg.model, &self.config.inference, &self.cpu) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(
-                    "rerank disabled for this process: failed to load model {}: {e}",
-                    cfg.model
-                );
-                RERANK_DISABLED.store(true, Ordering::Relaxed);
-                return Ok(Reranked::unscored(fused_paths, RerankRun::Disabled));
+        // Injected into the testable core below so the head/tail split, probe,
+        // and budget branch are unit-testable with `MockReranker` without a
+        // model load.
+        let reranker = match &self.reranker {
+            Some(injected) => injected.clone(),
+            None => {
+                if RERANK_DISABLED.load(Ordering::Relaxed) {
+                    return Ok(Reranked::unscored(fused_paths, RerankRun::Disabled));
+                }
+                match vault::search::get_or_load_reranker(&cfg.rerank.model, &self.config.inference, &self.cpu) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(
+                            "rerank disabled for this process: failed to load model {}: {e}",
+                            cfg.rerank.model
+                        );
+                        RERANK_DISABLED.store(true, Ordering::Relaxed);
+                        return Ok(Reranked::unscored(fused_paths, RerankRun::Disabled));
+                    }
+                }
             }
         };
 
-        let outcome = Self::rerank_within_budget(db, cfg, query, fused_paths, reranker.as_ref())?;
+        let extras = self.extra_candidates(db, cfg, &fused_paths, tags, tags_all, note_type, status)?;
+        let outcome = Self::rerank_within_budget(db, &cfg.rerank, query, fused_paths, &extras, reranker.as_ref())?;
         Ok(settle_rerank_outcome(
             outcome,
             &RERANK_OVER_BUDGET_STREAK,
@@ -803,13 +824,15 @@ impl OracleMcpServer {
     /// The rerank stage, pure over an injected [`Reranker`] and the DB - no
     /// model loader, no process-global latch or streak. Returns the reordered
     /// list, or the fused order tagged with why (`OverBudget` for a projected
-    /// batch over the budget, `Disable` for a probe scoring error). Unit-tested
-    /// with `MockReranker`.
+    /// batch over the budget, `Disable` for a probe scoring error). `extras`
+    /// join the scored head per [`RerankInput::plan`]; a list that is not
+    /// reordered never holds them. Unit-tested with `MockReranker`.
     fn rerank_within_budget(
         db: &SearchIndex,
         cfg: &RerankConfig,
         query: &str,
         fused_paths: Vec<String>,
+        extras: &[ExtraCandidates],
         reranker: &dyn Reranker,
     ) -> Result<RerankOutcome, McpError> {
         let input_k = cfg.input_k as usize;
@@ -817,15 +840,13 @@ impl OracleMcpServer {
             return Ok(RerankOutcome::FailOpen(fused_paths));
         }
 
-        // Head (reranked) / tail (kept in fused order). Cloned up front so the
-        // fail-open branches can return `fused_paths` without borrow conflicts.
-        let head_len = input_k.min(fused_paths.len());
-        let head_paths: Vec<String> = fused_paths.iter().take(head_len).cloned().collect();
-        let tail_paths: Vec<String> = fused_paths.iter().skip(head_len).cloned().collect();
+        // Cloned up front so the fail-open branches can return `fused_paths`
+        // without borrow conflicts.
+        let input = RerankInput::plan(&fused_paths, input_k, extras);
 
         // Resolve candidate texts (summary preferred, body fallback), truncated.
-        let mut items: Vec<(String, String)> = Vec::with_capacity(head_paths.len());
-        for path in &head_paths {
+        let mut items: Vec<(String, String)> = Vec::with_capacity(input.scored.len());
+        for path in &input.scored {
             if let Some(note) = db.get_note(path).map_err(Self::err)? {
                 let text = if !note.summary.is_empty() { note.summary } else { note.body };
                 let text: String = text.chars().take(RERANK_TEXT_MAX_CHARS).collect();
@@ -855,13 +876,13 @@ impl OracleMcpServer {
             return Ok(RerankOutcome::OverBudget(fused_paths));
         }
 
-        // Within budget: rerank the head, then append the untouched tail.
+        // Within budget: rerank the head, then append the rest in fused order.
         let scored = vault::search::rerank_paths(reranker, query, &items).map_err(Self::err)?;
         let Some((_, top_score)) = scored.first() else {
             return Ok(RerankOutcome::FailOpen(fused_paths));
         };
         let top_score = *top_score;
-        let out = scored.into_iter().map(|(path, _)| path).chain(tail_paths).collect();
+        let out = scored.into_iter().map(|(path, _)| path).chain(input.rest).collect();
         Ok(RerankOutcome::Reordered(out, top_score))
     }
 

@@ -333,6 +333,53 @@ pub struct RerankConfig {
     /// (`RERANK_OVER_BUDGET_LATCH_AFTER` in `server::pipeline`).
     #[serde(default = "default_rerank_latency_budget_ms")]
     pub latency_budget_ms: u64,
+    /// Notes outside the fused head that join the rerank input.
+    #[serde(default)]
+    pub extra: RerankExtraConfig,
+}
+
+/// The sources of extra rerank candidates (`retrieval.rerank.extra`). Off by
+/// default, and inert whenever the rerank stage does not run.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct RerankExtraConfig {
+    pub graph: GraphExtra,
+}
+
+/// How extra candidates enter the rerank input.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExtraMode {
+    /// They take the last slots of `input-k`; the pair count does not grow.
+    #[default]
+    Substitute,
+    /// They are scored on top of `input-k`.
+    Additive,
+}
+
+/// Graph neighbors of the fused head, ranked by personalized PageRank. The
+/// scorer's `ppr-*` and `min-edge-weight` keys are those of
+/// `retrieval.methods.graph`, whether or not that method is enabled.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct GraphExtra {
+    pub enabled: bool,
+    /// Most candidates the source proposes per query.
+    pub n: u32,
+    pub mode: ExtraMode,
+    /// Edge kinds to traverse. Empty traverses every kind.
+    pub edge_kinds: Vec<String>,
+}
+
+impl Default for GraphExtra {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            n: 10,
+            mode: ExtraMode::Substitute,
+            edge_kinds: default_edge_kinds(),
+        }
+    }
 }
 
 impl Default for RerankConfig {
@@ -343,6 +390,7 @@ impl Default for RerankConfig {
             model: default_rerank_model(),
             input_k: default_rerank_input_k(),
             latency_budget_ms: default_rerank_latency_budget_ms(),
+            extra: RerankExtraConfig::default(),
         }
     }
 }

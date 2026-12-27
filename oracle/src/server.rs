@@ -52,6 +52,8 @@ pub struct OracleMcpServer {
     /// Test seam: embeds the query instead of loading the production model.
     /// `None` is `vault::embedding::embed_query`.
     query_embedder: Option<std::sync::Arc<dyn vault::embedding::EmbeddingModel>>,
+    /// Test seam: reranks instead of loading the production cross-encoder.
+    reranker: Option<std::sync::Arc<dyn vault::search::Reranker>>,
     /// The CPU `config.inference.backend` resolves against, detected once.
     cpu: vault::cpu::CpuFeatures,
     /// Where served calls are recorded. `None` records nothing.
@@ -74,6 +76,7 @@ impl OracleMcpServer {
             db: std::sync::Arc::new(Mutex::new(db)),
             borg_config: None,
             query_embedder: None,
+            reranker: None,
             cpu: vault::cpu::CpuFeatures::detect(),
             serve_log: None,
         }
@@ -92,6 +95,13 @@ impl OracleMcpServer {
         embedder: std::sync::Arc<dyn vault::embedding::EmbeddingModel>,
     ) -> Self {
         self.query_embedder = Some(embedder);
+        self
+    }
+
+    /// Rerank with `reranker` instead of the production cross-encoder.
+    #[cfg(test)]
+    pub(crate) fn with_reranker(mut self, reranker: std::sync::Arc<dyn vault::search::Reranker>) -> Self {
+        self.reranker = Some(reranker);
         self
     }
 

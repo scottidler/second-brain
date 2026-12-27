@@ -351,3 +351,37 @@ fn serve_log_block_parses_and_refuses_unknown_keys() {
     let err = serde_yaml::from_str::<Config>("serve-log: {retention: 30}").expect_err("unknown key");
     assert!(err.to_string().contains("unknown field `retention`"), "{err}");
 }
+
+/// No `extra:` block adds no candidate; the graph source's own keys parse
+/// kebab-case beside the other rerank keys, and an unknown one fails the load.
+#[test]
+fn rerank_extra_graph_defaults_off_and_parses() {
+    for yaml in [
+        "",
+        "retrieval:\n  rerank: {input-k: 25}",
+        "retrieval:\n  rerank:\n    extra: {graph: {}}",
+    ] {
+        let cfg: Config = serde_yaml::from_str(yaml).expect("loads");
+        let graph = &cfg.retrieval.rerank.extra.graph;
+        assert!(!graph.enabled, "{yaml:?}");
+        assert_eq!((graph.n, graph.mode), (10, ExtraMode::Substitute), "{yaml:?}");
+        assert_eq!(graph.edge_kinds, ["wikilink"], "{yaml:?}");
+    }
+
+    let cfg: Config = serde_yaml::from_str(
+        "retrieval:\n  rerank:\n    extra:\n      graph: {enabled: true, n: 5, mode: additive, edge-kinds: [wikilink, semantic]}\n",
+    )
+    .expect("full block loads");
+    let graph = &cfg.retrieval.rerank.extra.graph;
+    assert!(graph.enabled && cfg.retrieval.rerank.enabled);
+    assert_eq!((graph.n, graph.mode), (5, ExtraMode::Additive));
+    assert_eq!(graph.edge_kinds, ["wikilink", "semantic"]);
+
+    for bad in [
+        "retrieval:\n  rerank:\n    extra: {graph: {edge_kinds: [semantic]}}",
+        "retrieval:\n  rerank:\n    extra: {graph: {mode: replace}}",
+        "retrieval:\n  rerank:\n    extra: {grpah: {enabled: true}}",
+    ] {
+        assert!(serde_yaml::from_str::<Config>(bad).is_err(), "{bad:?} must be rejected");
+    }
+}
