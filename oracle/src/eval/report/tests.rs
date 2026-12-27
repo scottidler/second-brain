@@ -45,6 +45,7 @@ fn sample_report(calibration: Option<CalibrationPanel>, inconclusive: bool) -> E
             inconclusive,
         },
         calibration,
+        read_after: ReadAfter::default(),
         paired: None,
     }
 }
@@ -138,5 +139,33 @@ fn render_appends_the_per_type_tables() {
     assert_eq!(
         shares.split_whitespace().collect::<Vec<_>>(),
         ["hybrid", "0.6000", "0.4000", "0.2000"]
+    );
+}
+
+#[test]
+fn read_after_line_gives_the_share_the_judge_grades_relevant() {
+    let line = |read_after| {
+        let mut r = sample_report(None, false);
+        r.read_after = read_after;
+        let out = r.render();
+        let lines: Vec<String> = out
+            .lines()
+            .filter(|l| l.starts_with("read-after"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 1, "{out}");
+        lines[0].clone()
+    };
+    assert_eq!(
+        line(ReadAfter {
+            pairs: 5,
+            graded: 4,
+            relevant: 3
+        }),
+        "read-after pairs: 5, judge grades 3/4 (75.0%) at 2 or higher, 1 not pooled"
+    );
+    assert_eq!(
+        line(ReadAfter::default()),
+        "read-after pairs: 0, none graded, 0 not pooled"
     );
 }

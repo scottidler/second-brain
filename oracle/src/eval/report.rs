@@ -2,8 +2,10 @@
 //! calibration panel, the fact-layer ablation and whether the configured
 //! target's rerank stage ran — plus a plain-text renderer for `sb` to print.
 
-use crate::eval::metrics::MetricMeans;
+use crate::eval::judge::HIT_THRESHOLD;
+use crate::eval::metrics::{Judgments, MetricMeans};
 use crate::eval::paired::PairedReport;
+use crate::eval::queries::Queries;
 use crate::eval::stratum::{self, ModeShares, StratumModes};
 use crate::server::RerankRun;
 
@@ -120,6 +122,51 @@ pub struct AblationReport {
     pub inconclusive: bool,
 }
 
+/// What the judge made of the notes past sessions read after a search: each
+/// query's `reads:` looked up in the grades the run already has. Diagnostic
+/// only; no score or verdict uses it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadAfter {
+    /// (query, read path) pairs in the query set.
+    pub pairs: usize,
+    /// Pairs the run graded. A read path no target pooled has no grade.
+    pub graded: usize,
+    /// Graded pairs at [`HIT_THRESHOLD`] or higher.
+    pub relevant: usize,
+}
+
+impl ReadAfter {
+    /// Count over `queries` and their `judgments`, aligned by index.
+    pub fn tally(queries: &Queries, judgments: &[Judgments]) -> Self {
+        let mut tally = Self::default();
+        for (q, grades) in queries.queries.iter().zip(judgments) {
+            tally.pairs += q.reads.len();
+            for grade in q.reads.iter().filter_map(|path| grades.get(path)) {
+                tally.graded += 1;
+                tally.relevant += usize::from(*grade >= HIT_THRESHOLD);
+            }
+        }
+        tally
+    }
+
+    /// The report line. No share is printed when nothing was graded.
+    fn render(&self) -> String {
+        let share = match self.graded {
+            0 => "none graded".to_string(),
+            n => format!(
+                "judge grades {}/{n} ({:.1}%) at {HIT_THRESHOLD} or higher",
+                self.relevant,
+                self.relevant as f64 / n as f64 * 100.0,
+            ),
+        };
+        format!(
+            "read-after pairs: {}, {share}, {} not pooled",
+            self.pairs,
+            self.pairs - self.graded
+        )
+    }
+}
+
 /// The full eval result.
 #[derive(Debug, Clone)]
 pub struct EvalReport {
@@ -140,6 +187,7 @@ pub struct EvalReport {
     pub total_judgments: usize,
     pub ablation: AblationReport,
     pub calibration: Option<CalibrationPanel>,
+    pub read_after: ReadAfter,
     /// The paired A/B table; `None` for a single-arm run. The rows above are
     /// always arm A on its own all-target pool.
     pub paired: Option<PairedReport>,
@@ -250,6 +298,7 @@ impl EvalReport {
                 );
             }
         }
+        o.push_str(&format!("\n{}\n", self.read_after.render()));
         for s in &self.strata {
             o.push_str(&format!("\nstratum {} ({} queries)\n", s.stratum, s.queries));
             for m in &s.modes {

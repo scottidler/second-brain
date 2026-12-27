@@ -38,6 +38,7 @@ fn fixture() -> (Queries, Vec<QueryRun>) {
                 tags: None,
                 strata: BTreeSet::new(),
                 calibration: None,
+                ..EvalQuery::default()
             },
             EvalQuery {
                 id: "q2".into(),
@@ -45,6 +46,7 @@ fn fixture() -> (Queries, Vec<QueryRun>) {
                 tags: None,
                 strata: BTreeSet::new(),
                 calibration: Some(BTreeMap::from([("notes/a.md".to_string(), 3u8)])),
+                ..EvalQuery::default()
             },
         ],
     };
@@ -307,6 +309,61 @@ fn evaluate_flags_a_latched_off_rerank() {
     assert!(!out.contains("ran 2/2"), "{out}");
 }
 
+/// [`MockJudge`] that counts its calls.
+struct CountingJudge {
+    inner: MockJudge,
+    calls: std::cell::Cell<usize>,
+}
+
+impl RelevanceJudge for CountingJudge {
+    fn judge(&self, query: &str, title: &str, text: &str) -> Result<u8> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.judge(query, title, text)
+    }
+}
+
+/// The read-after line is built from grades the run already has: it adds no
+/// judge call and moves no other line.
+#[test]
+fn read_after_counts_pooled_reads_without_judging_or_moving_a_row() {
+    let run = |queries: &Queries, runs: &[QueryRun]| {
+        let cache = cache::JudgmentCache::open_memory().expect("cache");
+        let judge = CountingJudge {
+            inner: judge(),
+            calls: std::cell::Cell::new(0),
+        };
+        let report =
+            unwrap_report(evaluate(queries, runs, None, &cache, &judge, &EvalOpts::default()).expect("evaluate"));
+        (report, judge.calls.get())
+    };
+    let (mut queries, runs) = fixture();
+    let (plain, plain_calls) = run(&queries, &runs);
+    // `a` grades 3, `b` grades 0, `c` grades 2; no target pooled the last.
+    queries.queries[0].reads = ["notes/a.md", "notes/b.md", "notes/c.md", "notes/unpooled.md"]
+        .map(String::from)
+        .into();
+    queries.queries[1].zero_hit = true;
+    let (labelled, calls) = run(&queries, &runs);
+
+    assert_eq!(calls, plain_calls);
+    assert_eq!(
+        labelled.read_after,
+        ReadAfter {
+            pairs: 4,
+            graded: 3,
+            relevant: 2
+        }
+    );
+    let others = |r: &EvalReport| -> Vec<String> {
+        r.render()
+            .lines()
+            .filter(|l| !l.starts_with("read-after"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(others(&labelled), others(&plain));
+}
+
 // ---- paired A/B ----------------------------------------------------------
 
 fn paired_opts() -> EvalOpts {
@@ -335,6 +392,7 @@ fn paired_fixture(b_first: &[bool]) -> (Queries, Vec<QueryRun>, Vec<QueryRun>) {
                 tags: None,
                 strata: BTreeSet::new(),
                 calibration: None,
+                ..EvalQuery::default()
             })
             .collect(),
     };

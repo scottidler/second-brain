@@ -197,6 +197,12 @@ impl OracleCli {
                         out.display()
                     );
                     println!(
+                        "labels: {} read-after pairs, {} zero-hit queries, {} calls with no readable result",
+                        mined.read_after_pairs(),
+                        mined.zero_hit_queries(),
+                        mined.calls_without_results
+                    );
+                    println!(
                         "sessions: {} total, {} personal, {} work (dropped), {} missing or unknown scope (dropped), \
                          {} personal without a transcript",
                         mined.sessions_total,

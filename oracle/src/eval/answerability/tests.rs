@@ -51,6 +51,7 @@ fn queries(n: usize) -> Queries {
                 tags: None,
                 strata: Default::default(),
                 calibration: None,
+                ..EvalQuery::default()
             })
             .collect(),
     }

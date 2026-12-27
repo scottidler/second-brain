@@ -71,3 +71,13 @@ fn rejects_a_stratum_that_names_no_note_type() {
         assert!(err.contains("query typo") && err.contains(tag), "{err}");
     }
 }
+
+#[test]
+fn loads_the_miner_labels_and_defaults_them_when_absent() {
+    let f = write_tmp(
+        "queries:\n  - id: a\n    query: q\n    reads: [x.md, y.md, x.md]\n  - id: b\n    query: q2\n    zero-hit: true\n  - id: c\n    query: q3\n",
+    );
+    let q = Queries::load(f.path()).expect("load").queries;
+    let labels: Vec<_> = q.iter().map(|q| (q.reads.len(), q.zero_hit)).collect();
+    assert_eq!(labels, [(2, false), (0, true), (0, false)]);
+}

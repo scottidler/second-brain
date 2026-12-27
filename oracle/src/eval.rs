@@ -42,7 +42,7 @@ pub use judge::MockJudge;
 pub use judge::{FabricJudge, RelevanceJudge};
 pub use paired::{PairedReport, PairedRow, Split, Verdict};
 pub use queries::{EvalQuery, Queries};
-pub use report::{AblationReport, CalibrationPanel, EvalReport, Latency, ModeReport, RerankTally};
+pub use report::{AblationReport, CalibrationPanel, EvalReport, Latency, ModeReport, ReadAfter, RerankTally};
 pub use stratum::{ModeShares, PairedShares, StratumModes, StratumRow};
 
 /// Fixed hop budget for graph modes during eval: 2 so 2-hop fact paths
@@ -636,6 +636,7 @@ pub fn evaluate(
             inconclusive: fact_touched == 0,
         },
         calibration,
+        read_after: ReadAfter::tally(queries, &per_query),
         paired,
     };
     Ok(EvalOutcome::Report(Box::new(report)))

@@ -179,3 +179,68 @@ configured             confirm   0.8551  0.8482  -0.0068  [-0.0443, +0.0259]   2
   {"break": "a type the row never surfaced prints as zero", "file": "oracle/src/eval/stratum.rs", "old": "\"  {:>w$}\", \"-\"", "new": "\"  {:>w$}\", \"0\"", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::stratum::tests::render_shares_dashes_a_type_the_row_never_surfaced"]}
 ]
 ```
+
+## Phase 2: Miner labels
+
+### Design decisions
+- The transcript parser returns one `SearchCall` per call, with ranked paths and reads: `oracle/src/eval/mine.rs:searches_in_transcript`. `mine` merges them per distinct query into `MinedQuery`.
+- A read counts for every earlier search in the same file that returned the path: `mine.rs:open_call`. The doc says "paths read after that search", and the `--gaps` rule reads the same way. The search's result must be in the transcript before the read was issued.
+- A read that errored or answered `found: false` is no pair: `mine.rs:read_succeeded`.
+- A call whose result the transcript does not show is unknown: `mine.rs:ranked_paths`. It gives no pairs, and its query is never `zero-hit`. The CLI prints the count of such calls.
+- A `tool_use` id counts once per file. Claude Code writes `api-request-blob` lines that repeat earlier calls and results under the same ids. Counted again, an old read would follow a newer search.
+- Absent labels are not written, and the loader defaults both keys: `oracle/src/eval/queries.rs:EvalQuery`.
+- The diagnostic is looked up in the grades the run already made: `oracle/src/eval/report.rs:ReadAfter::tally`. It takes no judge, so it cannot call one. It sits after the calibration line, and no other line changes.
+
+### Deviations
+- The printed `knowledge_search` call count drops, because the replayed calls are no longer counted. The distinct queries, their order and their ids are the same.
+- `queries_in_transcript` is gone. `searches_in_transcript` replaces it, and its test moved over.
+- `oracle/AGENTS.md` got its miner sentences here, not in Phase 4, as Phase 1 did for its rows.
+
+### Tradeoffs
+- Reads are matched inside one transcript file vs across a session's files: crossing files needs an order by timestamp between a parent and its subagents. In the export below, 5 reads matched only a search in another file of the session.
+- An oversized search result stays unknown vs reading the file it was saved to: 17 calls had one, and 6 of those files still exist.
+- A read path that no target pooled is reported as `not pooled` vs judging it: judging would add calls.
+
+### Open questions
+- `clyde` reads its catalog from `XDG_DATA_HOME`. A mining run with that variable redirected, as the arms do, builds a fresh catalog without the staged sessions and finds fewer queries (397 against 471 here). Phase 5 should mine without the redirect.
+
+### Evidence
+
+**Mining run**, old and new code over the same saved `clyde session export`, output to scratch. Counts only.
+
+| | old code | new code |
+|---|---|---|
+| personal sessions / work dropped | 9,320 / 3,916 | 9,320 / 3,916 |
+| calls | 710 | 492 |
+| distinct queries | 471 | 471 |
+| read-after pairs | - | 110, on 65 queries |
+| zero-hit queries | - | 65 |
+| calls with no readable result | - | 40 |
+
+- Ids, texts and order are equal between the two files, all 471.
+- A separate Python parse of the same transcripts gave the same 471, 492, 110, 65 and 40.
+- No LLM call was made. The live oracle log and the vault were not written.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "ranked paths lose their rank order", "file": "oracle/src/eval/mine.rs", "old": "searches[i].ranked = result.as_ref().and_then(ranked_paths),", "new": "searches[i].ranked = result.as_ref().and_then(ranked_paths).map(|r| r.into_iter().rev().collect()),", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_search_yields_its_ranked_paths_and_its_follow_up_read"]},
+  {"break": "a read counts for a search that did not return it", "file": "oracle/src/eval/mine.rs", "old": "is_some_and(|r| r.contains(&path))", "new": "is_some_and(|r| !r.is_empty())", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_read_counts_for_every_earlier_search_that_returned_it_and_no_other"]},
+  {"break": "a read counts before the search's result arrived", "file": "oracle/src/eval/mine.rs", "old": "is_some_and(|r| r.contains(&path))", "new": "is_none_or(|r| r.contains(&path))", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_read_issued_before_the_result_arrived_is_no_follow_up"]},
+  {"break": "a failed or empty read is a pair", "file": "oracle/src/eval/mine.rs", "old": "    !errored && !not_found", "new": "    !errored || !not_found", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_read_that_failed_or_found_no_note_is_no_pair_and_an_oversized_one_is"]},
+  {"break": "an oversized read is no pair", "file": "oracle/src/eval/mine.rs", "old": "    !errored && !not_found", "new": "    result.is_some() && !errored && !not_found", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_read_that_failed_or_found_no_note_is_no_pair_and_an_oversized_one_is"]},
+  {"break": "a replayed call counts again", "file": "oracle/src/eval/mine.rs", "old": "!seen.insert(id.to_string())", "new": "!seen.insert(id.to_string()) && id.is_empty()", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_replayed_call_counts_once"]},
+  {"break": "one empty call makes the query zero-hit", "file": "oracle/src/eval/mine.rs", "old": "merged.zero_hit &= zero_hit;", "new": "merged.zero_hit |= zero_hit;", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::zero_hit_needs_every_call_of_the_query_to_return_nothing"]},
+  {"break": "a call with no result reads as empty", "file": "oracle/src/eval/mine.rs", "old": "call.ranked.is_some_and(|r| r.is_empty())", "new": "call.ranked.is_none_or(|r| r.is_empty())", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::zero_hit_needs_every_call_of_the_query_to_return_nothing"]},
+  {"break": "hits without a path are dropped", "file": "oracle/src/eval/mine.rs", "old": ".map(|hit| str_field(hit, \"path\").map(str::to_string))", "new": ".filter_map(|hit| str_field(hit, \"path\").map(|p| Some(p.to_string())))", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::an_unknown_result_shape_is_not_a_zero_hit"]},
+  {"break": "a later call replaces the reads", "file": "oracle/src/eval/mine.rs", "old": "merged.reads.extend(call.reads);", "new": "merged.reads = call.reads;", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::reads_of_one_query_merge_across_sessions"]},
+  {"break": "the scope check admits work sessions", "file": "oracle/src/eval/mine.rs", "old": "Some(\"work\") => ScopeVerdict::Work,", "new": "Some(\"work\") => ScopeVerdict::Personal,", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_work_session_contributes_no_query_and_no_label", "eval::mine::tests::a_work_session_and_a_session_with_no_scope_contribute_no_queries"]},
+  {"break": "the scope check admits sessions with no scope", "file": "oracle/src/eval/mine.rs", "old": "_ => ScopeVerdict::Unknown,", "new": "_ => ScopeVerdict::Personal,", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::a_work_session_and_a_session_with_no_scope_contribute_no_queries", "eval::mine::tests::the_scope_key_absent_from_the_export_json_drops_the_session"]},
+  {"break": "the id covers a label", "file": "oracle/src/eval/mine.rs", "old": "stable_hash(&dedup_key(&q.query))", "new": "stable_hash(&format!(\"{}{}\", dedup_key(&q.query), q.zero_hit))", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::labels_do_not_change_the_ids_and_load_back", "eval::mine::tests::the_rendered_set_loads_as_an_eval_query_set_with_stable_ids"]},
+  {"break": "a false label is written", "file": "oracle/src/eval/mine.rs", "old": "    #[serde(skip_serializing_if = \"std::ops::Not::not\")]\n", "new": "", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::mine::tests::an_absent_label_is_not_written"]},
+  {"break": "the loader reads zero_hit, not zero-hit", "file": "oracle/src/eval/queries.rs", "old": "#[serde(rename_all = \"kebab-case\")]\npub struct EvalQuery", "new": "#[serde(rename_all = \"snake_case\")]\npub struct EvalQuery", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::queries::tests::loads_the_miner_labels_and_defaults_them_when_absent"]},
+  {"break": "grade 2 is not relevant", "file": "oracle/src/eval/report.rs", "old": "*grade >= HIT_THRESHOLD", "new": "*grade > HIT_THRESHOLD", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::read_after_counts_pooled_reads_without_judging_or_moving_a_row"]},
+  {"break": "the share is over all pairs", "file": "oracle/src/eval/report.rs", "old": "self.relevant as f64 / n as f64", "new": "self.relevant as f64 / self.pairs as f64", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::report::tests::read_after_line_gives_the_share_the_judge_grades_relevant"]}
+]
+```

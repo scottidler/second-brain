@@ -18,7 +18,7 @@ pub struct Queries {
 
 /// One evaluation query. `calibration` is non-empty only on the handful of
 /// queries used to validate the LLM judge against hand labels.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct EvalQuery {
     /// Stable identifier; also part of the judgment cache key. Never reuse an id
@@ -40,6 +40,14 @@ pub struct EvalQuery {
     /// may be empty while awaiting labels (filled via `--emit-calibration`).
     #[serde(default)]
     pub calibration: Option<BTreeMap<String, u8>>,
+    /// Paths a past session read after this query returned them, from
+    /// `--mine-queries`. A usage signal for the read-after diagnostic; it
+    /// scores nothing.
+    #[serde(default)]
+    pub reads: BTreeSet<String>,
+    /// Every past call of this query returned nothing, from `--mine-queries`.
+    #[serde(default)]
+    pub zero_hit: bool,
 }
 
 impl EvalQuery {
