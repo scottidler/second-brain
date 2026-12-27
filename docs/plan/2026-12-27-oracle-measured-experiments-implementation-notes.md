@@ -371,3 +371,78 @@ Timings on a `sqlite3 .backup` copy of the live index in scratch, ripr, 416 MB, 
   {"break": "the template carries a key serve-log refuses", "file": "config/templates/oracle.yml.example", "old": "  retention-days: 0     # 0 keeps", "new": "  retention: 0     # 0 keeps", "run": "cargo test -p sb --lib oracle_template", "tests": ["cli::bootstrap::tests::oracle_template_parses_as_typed_config"]}
 ]
 ```
+
+## Phase 5: Grow the operator set and freeze the strata
+
+Run by the main session on ripr, 2026-12-27, binary `sb v0.22.15`. `$P5` = `/media/saidler/4tb/claude-tmp/claude-1000/s/016336041387/scratchpad/phase5`.
+
+### Design decisions
+- The set grew from 247 to 342 queries. 471 were mined; 247 were already in the set, 84 had been dropped in October and stay dropped, 31 new ones are one word, and 14 new ones are personal or session-specific. The other 95 were appended with their `reads:` and `zero-hit:` labels.
+- Stratum tags were written for `session`, `youtube` and `article`: the only types with 30 or more confirm queries. A tag on a smaller type could only ever print `insufficient`.
+- Membership comes from the baseline run's own pool, not from the cache, which also holds October grades. The pool was read by re-running with `--emit-calibration` and every query marked for calibration, against the filled cache, with a `fabric` stub that always fails.
+- The snapshot was taken after the live embed tick had removed the tombstone's vector.
+
+### Deviations
+- The baseline scores the 6 legacy targets and `configured`, because the harness always runs all 7. The pool is the union of the 7, and all 7 ran on today's retrieval, so no arm of Phases 6 to 9 shaped it.
+- Labels were added to new queries only. An existing query gained a stratum tag and nothing else.
+
+### Tradeoffs
+- Paraphrases of one question were kept, as in October: each has its own id.
+
+### Open questions
+- None.
+
+### Evidence
+
+**Release 1, checked after the deploy**
+- `sb --version` prints `sb v0.22.15`. Tag `v0.22.15`, CI green on `518a580`.
+- A live search added one row: `cli`, 3 results, rerank ran, top score 4.99.
+- Embedding rows on tombstoned notes: 1 before the first embed tick of the new binary, 0 after it.
+
+**Snapshot**: 2026-12-27T13:10:49-08:00, sha256 `262f0531e8aed6e68e0d9011072dcba8d112e9cfd90f941e166749177e171d0d`, at `$P5/arm/sb/oracle/oracle.db`.
+
+**Baseline**, 342 queries, exit 0, judge pin `Model: claude-sonnet-5`. `judgments: 7646 total, 0 from truncated bodies`. 2,049 new judge calls (cache 14,498 to 16,547).
+
+```
+mode                     nDCG@K   Recall@K      MRR   n(ndcg/rec/mrr)    p50 ms    p95 ms   rerank
+----------------------------------------------------------------------------------------------------
+bm25                     0.2136     0.1970   0.3354    296/247/247         0.8       2.3   -
+vector                   0.6003     0.6657   0.7116    296/247/247        49.5      55.7   -
+hybrid                   0.6194     0.6927   0.7165    296/247/247        49.2      56.8   -
+graph                    0.3481     0.4915   0.3572    296/247/247       420.7     506.7   -
+graph-hybrid             0.4406     0.5272   0.5292    296/247/247       421.6     505.4   -
+graph-hybrid (no fact)   0.4406     0.5272   0.5292    296/247/247       474.6     583.0   -
+configured               0.7507     0.8084   0.8350    296/247/247       414.4     796.5   ran 342/342
+```
+
+```
+gain share by note type (each row sums to that mode's nDCG@K)
+mode                      all  article    book    code   daily  digest  entity  github   image    link  meeting     moc    note     pdf  research  review  session  social  system  untyped   video   vocab  youtube
+bm25                   0.2136   0.0446       -       -       -  0.0037  0.0068  0.0084       -       -   0.0022       -  0.0046       -    0.0085  0.0000   0.0348  0.0052       -        -       -       -   0.0948
+vector                 0.6003   0.1349  0.0000  0.0002  0.0000  0.0029  0.0054  0.0136  0.0000  0.0000   0.0089  0.0000  0.0158  0.0000    0.0148       -   0.0954  0.0069  0.0000        -       -  0.0000   0.3015
+hybrid                 0.6194   0.1395  0.0000  0.0002  0.0000  0.0043  0.0069  0.0143  0.0000       -   0.0087  0.0000  0.0165  0.0000    0.0157  0.0000   0.1012  0.0064       -        -       -  0.0000   0.3055
+graph                  0.3481   0.0737  0.0000  0.0002       -  0.0019  0.0125  0.0075       -       -   0.0056       -  0.0096  0.0000    0.0090  0.0000   0.0539  0.0038       -   0.0001       -       -   0.1704
+graph-hybrid           0.4406   0.0994  0.0000  0.0002       -  0.0023  0.0120  0.0113       -       -   0.0064       -  0.0109  0.0000    0.0124  0.0000   0.0649  0.0055       -   0.0001       -       -   0.2150
+graph-hybrid (no fact) 0.4406   0.0994  0.0000  0.0002       -  0.0023  0.0120  0.0113       -       -   0.0064       -  0.0109  0.0000    0.0124  0.0000   0.0649  0.0055       -   0.0001       -       -   0.2150
+configured             0.7507   0.1366       -  0.0002  0.0000  0.0070  0.0159  0.0191       -       -   0.0097  0.0000  0.0129  0.0000    0.0120       -   0.1648  0.0107  0.0000        -  0.0002  0.0000   0.3616
+```
+
+- `read-after pairs: 12, judge grades 4/9 (44.4%) at 2 or higher, 3 not pooled`.
+
+**Frozen strata**, queries whose baseline pool holds a note of the type graded 2 or higher:
+
+| type | queries | tune | confirm | tagged |
+|---|---|---|---|---|
+| youtube | 181 | 94 | 87 | yes |
+| article | 104 | 49 | 55 | yes |
+| session | 81 | 40 | 41 | yes |
+| github | 35 | 19 | 16 | no |
+| entity | 30 | 16 | 14 | no |
+
+- The session stratum clears the floor of 30 on confirm.
+
+**Vault set**: ids, 247 unchanged and in order, 95 added, 0 removed. `sb oracle eval --queries <vault set>` exits 0 with 0 pooled notes unjudged, 0 new judge calls, and every score equal to the baseline's. `configured` nDCG@10 by stratum: article 0.7879, session 0.7983, youtube 0.7949.
+
+### Tests proven to fail
+
+Documentation only. No test was added.
