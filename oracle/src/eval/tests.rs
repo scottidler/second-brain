@@ -1,9 +1,10 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn jt(title: &str) -> JudgeText {
     JudgeText {
         title: title.to_string(),
+        note_type: "article".to_string(),
         text: format!("body of {title}"),
         content_hash: format!("h-{title}"),
         truncated: false,
@@ -35,12 +36,14 @@ fn fixture() -> (Queries, Vec<QueryRun>) {
                 id: "q1".into(),
                 query: "alpha".into(),
                 tags: None,
+                strata: BTreeSet::new(),
                 calibration: None,
             },
             EvalQuery {
                 id: "q2".into(),
                 query: "beta".into(),
                 tags: None,
+                strata: BTreeSet::new(),
                 calibration: Some(BTreeMap::from([("notes/a.md".to_string(), 3u8)])),
             },
         ],
@@ -330,6 +333,7 @@ fn paired_fixture(b_first: &[bool]) -> (Queries, Vec<QueryRun>, Vec<QueryRun>) {
                 id: format!("p{i}"),
                 query: format!("query {i}"),
                 tags: None,
+                strata: BTreeSet::new(),
                 calibration: None,
             })
             .collect(),
@@ -489,4 +493,255 @@ fn single_arm_run_has_no_paired_table() {
         unwrap_report(evaluate(&queries, &runs, None, &cache, &judge(), &EvalOpts::default()).expect("evaluate"));
     assert!(report.paired.is_none());
     assert!(!report.render().contains("paired A/B"));
+}
+
+/// `n` queries whose relevant note `r` sits at a rank that varies by query, so
+/// deltas vary. `configured`: arm B always lifts `r` to first. `vector`: arm B
+/// sinks it on every fourth query and lifts it on the rest.
+fn varied_fixture(n: usize) -> (Queries, Vec<QueryRun>, Vec<QueryRun>) {
+    let (queries, mut a, mut b) = paired_fixture(&vec![true; n]);
+    for (i, (ra, rb)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+        let second = ["notes/x.md", "notes/r.md"].map(String::from).to_vec();
+        let third = ["notes/x.md", "notes/y.md", "notes/r.md"].map(String::from).to_vec();
+        ra.texts.insert("notes/y.md".into(), jt("Y"));
+        let configured = if i % 2 == 0 { &second } else { &third };
+        ra.ranked.insert(CONFIGURED_LABEL.into(), configured.clone());
+        let vector = if i % 4 == 0 { third } else { vec!["notes/r.md".to_string()] };
+        rb.ranked.insert("vector".into(), vector);
+    }
+    (queries, a, b)
+}
+
+/// Tag the queries `member` picks with the session stratum.
+fn tag_session(queries: &mut Queries, member: impl Fn(usize) -> bool) {
+    for (i, q) in queries.queries.iter_mut().enumerate() {
+        if member(i) {
+            q.strata.insert("session".to_string());
+        }
+    }
+}
+
+/// Everything a paired row states, floats as bits.
+type RowBits = (String, Split, [u64; 6], usize, Verdict);
+
+fn row_bits(r: &PairedRow) -> RowBits {
+    let floats = [r.ndcg_a, r.ndcg_b, r.delta, r.ci.0, r.ci.1, r.mdd.unwrap_or(0.0)];
+    (r.target.clone(), r.split, floats.map(f64::to_bits), r.n, r.verdict)
+}
+
+/// The expected bits were printed by the code before the per-type rows existed
+/// (commit d0866be), over this same fixture.
+#[test]
+fn per_type_rows_leave_every_paired_row_bit_identical() {
+    let golden: [(&str, Split, [u64; 6]); 4] = [
+        (
+            "vector",
+            Split::Tune,
+            [
+                0x3fe430939835353f,
+                0x3fed555555555555,
+                0x3fd249837a40402d,
+                0x3fc49306f480805d,
+                0x3fd79ed8cf959583,
+                0x3fc422d79e0762ff,
+            ],
+        ),
+        (
+            "vector",
+            Split::Confirm,
+            [
+                0x3fe430939835353f,
+                0x3feaaaaaaaaaaaab,
+                0x3fc9e85c49d5d5b3,
+                0x3fb3d0b893abab65,
+                0x3fd4f42e24eaead8,
+                0x3fc9786ac0a424f6,
+            ],
+        ),
+        (
+            CONFIGURED_LABEL,
+            Split::Tune,
+            [
+                0x3fe1bee82a162b85,
+                0x3ff0000000000000,
+                0x3fdc822fabd3a8f5,
+                0x3fda69e5dfb90e57,
+                0x3fde9a7977ee4395,
+                0x3fabe6b498f42678,
+            ],
+        ),
+        (
+            CONFIGURED_LABEL,
+            Split::Confirm,
+            [
+                0x3fe271ab6e1f09ba,
+                0x3ff0000000000000,
+                0x3fdb1ca923c1ec8c,
+                0x3fd9045f57a751ec,
+                0x3fdd34f2efdc872c,
+                0x3fabe6b498f42678,
+            ],
+        ),
+    ];
+    let (mut queries, a, b) = varied_fixture(24);
+    tag_session(&mut queries, |i| i % 3 == 0);
+    let cache = cache::JudgmentCache::open_memory().expect("cache");
+    let outcome = evaluate(&queries, &a, Some(&b), &cache, &paired_judge(24), &paired_opts()).expect("evaluate");
+    let (_, paired) = unwrap_paired(outcome);
+
+    assert_eq!(
+        paired.rows.len(),
+        mode_labels().len() * 2,
+        "stratum rows live in their own list"
+    );
+    assert!(!paired.strata.is_empty(), "the per-type rows are present");
+    let scored: Vec<RowBits> = paired.rows.iter().filter(|r| r.n > 0).map(row_bits).collect();
+    let want: Vec<RowBits> = golden
+        .into_iter()
+        .map(|(target, split, bits)| (target.to_string(), split, bits, 12, Verdict::Ship))
+        .collect();
+    assert_eq!(scored, want);
+}
+
+/// Every delta is positive at both sizes; only the paired n differs. The
+/// all-query row keeps today's rule and ships at 29.
+#[test]
+fn stratum_of_29_is_insufficient_and_30_ships() {
+    for (members, want) in [(29, Verdict::Insufficient), (30, Verdict::Ship)] {
+        let (mut queries, a, b) = varied_fixture(100);
+        let confirm: Vec<usize> = (0..100)
+            .filter(|i| Split::of(&format!("p{i}")) == Split::Confirm)
+            .take(members)
+            .collect();
+        assert_eq!(confirm.len(), members, "the fixture holds enough confirm queries");
+        tag_session(&mut queries, |i| confirm.contains(&i));
+        let cache = cache::JudgmentCache::open_memory().expect("cache");
+        let outcome = evaluate(&queries, &a, Some(&b), &cache, &paired_judge(100), &paired_opts()).expect("evaluate");
+        let (_, paired) = unwrap_paired(outcome);
+        let stratum = paired
+            .strata
+            .iter()
+            .find(|s| s.stratum == "session" && s.row.target == CONFIGURED_LABEL && s.row.split == Split::Confirm)
+            .expect("session stratum row");
+        assert_eq!(stratum.row.n, members);
+        assert!(stratum.row.ci.0 > 0.0, "every delta is positive");
+        assert_eq!(stratum.row.verdict, want, "{members} members");
+        assert_eq!(
+            row(&paired, CONFIGURED_LABEL, Split::Confirm).verdict,
+            Verdict::Ship,
+            "the all-query row has no floor"
+        );
+    }
+}
+
+/// Membership is the query's tag: a query whose pool is full of session notes
+/// is not in the stratum without it, and a tagged query is in it even when no
+/// arm surfaces a session note.
+#[test]
+fn stratum_membership_is_the_tag_never_the_pool() {
+    let (mut queries, mut a, b) = varied_fixture(8);
+    for (i, run) in a.iter_mut().enumerate() {
+        let ty = if i < 4 { "session" } else { "article" };
+        for text in run.texts.values_mut() {
+            text.note_type = ty.to_string();
+        }
+    }
+    tag_session(&mut queries, |i| i >= 5);
+    let cache = cache::JudgmentCache::open_memory().expect("cache");
+    let outcome = evaluate(&queries, &a, Some(&b), &cache, &paired_judge(8), &paired_opts()).expect("evaluate");
+    let (report, paired) = unwrap_paired(outcome);
+
+    let modes = &report.strata[0];
+    assert_eq!((modes.stratum.as_str(), modes.queries), ("session", 3));
+    let configured = modes.modes.iter().find(|m| m.mode == CONFIGURED_LABEL).expect("row");
+    assert_eq!((configured.means.n_ndcg, configured.latency.n), (3, 3));
+    let n: usize = paired
+        .strata
+        .iter()
+        .filter(|s| s.row.target == CONFIGURED_LABEL)
+        .map(|s| s.row.n)
+        .sum();
+    assert_eq!(n, 3, "tune and confirm together hold the tagged queries only");
+}
+
+/// Shares per type sum to the row's nDCG on both reports, with several types
+/// earning gain and one note untyped.
+#[test]
+fn per_type_gain_shares_sum_to_the_ndcg() {
+    let n = 24;
+    let (queries, mut a, b) = varied_fixture(n);
+    for run in &mut a {
+        run.texts.get_mut("notes/r.md").expect("r").note_type = "session".to_string();
+        run.texts.get_mut("notes/y.md").expect("y").note_type = String::new();
+    }
+    let judge = (0..n).fold(MockJudge::new(0), |j, i| {
+        let q = format!("query {i}");
+        j.with(&q, "R", 3).with(&q, "X", 1).with(&q, "Y", 2)
+    });
+    let cache = cache::JudgmentCache::open_memory().expect("cache");
+    let outcome = evaluate(&queries, &a, Some(&b), &cache, &judge, &paired_opts()).expect("evaluate");
+    let (report, paired) = unwrap_paired(outcome);
+
+    let configured = report
+        .gain_shares
+        .iter()
+        .find(|s| s.mode == CONFIGURED_LABEL)
+        .expect("configured shares");
+    let types: Vec<&str> = configured.shares.keys().map(String::as_str).collect();
+    assert_eq!(types, ["article", "session", stratum::UNTYPED]);
+    assert!(configured.shares.values().all(|s| *s > 0.0), "{configured:?}");
+    for s in &report.gain_shares {
+        let mode = report.modes.iter().find(|m| m.mode == s.mode).expect("mode row");
+        let sum: f64 = s.shares.values().sum();
+        assert!((sum - mode.means.ndcg).abs() < 1e-9, "{}: {sum}", s.mode);
+    }
+    assert_eq!(paired.gain_shares.len(), 4, "two targets ran, each on tune and confirm");
+    for s in &paired.gain_shares {
+        let r = row(&paired, &s.target, s.split);
+        let (sum_a, sum_b): (f64, f64) = (s.shares_a.values().sum(), s.shares_b.values().sum());
+        assert!((sum_a - r.ndcg_a).abs() < 1e-9, "{} A: {sum_a}", s.target);
+        assert!((sum_b - r.ndcg_b).abs() < 1e-9, "{} B: {sum_b}", s.target);
+    }
+}
+
+#[test]
+fn a_pooled_path_out_of_the_index_has_its_own_bucket() {
+    let mut run = QueryRun {
+        texts: texts(&[("notes/a.md", "A"), ("notes/b.md", "B")]),
+        ..QueryRun::default()
+    };
+    run.texts.get_mut("notes/b.md").expect("b").note_type = String::new();
+    assert_eq!(run.bucket("notes/a.md"), "article");
+    assert_eq!(run.bucket("notes/b.md"), stratum::UNTYPED);
+    assert_eq!(run.bucket("notes/gone.md"), stratum::NOT_IN_INDEX);
+}
+
+/// The live path fills the type from the index, and the type stays out of the
+/// content hash, so judgments cached before it existed still hit.
+#[test]
+fn attach_texts_carries_the_type_outside_the_content_hash() {
+    let db = SearchIndex::open_memory().expect("db");
+    let note = vault::note::Note {
+        path: PathBuf::from("notes/s.md"),
+        frontmatter: vault::frontmatter::Frontmatter {
+            title: Some("S".to_string()),
+            note_type: Some("session".to_string()),
+            ..Default::default()
+        },
+        body: "session body".to_string(),
+        raw: "---\n---\nsession body".to_string(),
+    };
+    db.index_one(&note, 100).expect("seed note");
+    let server = OracleMcpServer::new(Config::default(), db);
+    let mut runs = vec![QueryRun {
+        ranked: ranked(&[("vector", &["notes/s.md"])]),
+        ..QueryRun::default()
+    }];
+    attach_texts(&[&server], &mut runs, None).expect("attach");
+    let text = &runs[0].texts["notes/s.md"];
+    assert_eq!(text.note_type, "session");
+    assert_eq!(
+        text.content_hash,
+        cache::stable_hash(&format!("{}\n{}", text.title, text.text))
+    );
 }

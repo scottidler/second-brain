@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::server::RerankRun;
 
@@ -157,6 +159,8 @@ fn render_names_every_column_and_the_gate() {
         rerank_a: RerankTally::from_runs([RerankRun::Off].into_iter()),
         rerank_b: RerankTally::from_runs([RerankRun::Ran].into_iter()),
         rows: vec![row],
+        strata: Vec::new(),
+        gain_shares: Vec::new(),
     };
     let out = report.render();
     for col in [
@@ -186,6 +190,8 @@ fn render_warns_when_arm_b_rerank_did_not_run() {
         rerank_a: RerankTally::from_runs([RerankRun::Off, RerankRun::Off].into_iter()),
         rerank_b: RerankTally::from_runs([RerankRun::Ran, RerankRun::Disabled].into_iter()),
         rows: Vec::new(),
+        strata: Vec::new(),
+        gain_shares: Vec::new(),
     };
     let out = report.render();
     assert!(out.contains("arm B NOT RUN 1/2"), "{out}");
@@ -193,4 +199,53 @@ fn render_warns_when_arm_b_rerank_did_not_run() {
         out.contains("WARNING: arm B has rerank enabled but it did NOT run on 1/2"),
         "{out}"
     );
+}
+
+#[test]
+fn paired_pool_keeps_both_top_k_lists_and_nothing_else() {
+    let pool = paired_pool(
+        &list(&["a", "deep"]),
+        &list(&["b"]),
+        &judged(&[("a", 1), ("b", 0), ("deep", 3), ("other", 3)]),
+        1,
+    );
+    assert_eq!(pool, judged(&[("a", 1), ("b", 0)]));
+}
+
+/// The stratum and share tables follow the paired table; the lines above them
+/// do not change.
+#[test]
+fn render_appends_the_per_type_tables() {
+    let scores = [PairedScore {
+        ndcg_a: 0.5,
+        ndcg_b: 0.7,
+    }];
+    let all = summarize("configured", Split::Confirm, &scores, vec![1.0], vec![2.0], None);
+    let mut report = PairedReport {
+        compare_db: None,
+        compare_config: None,
+        latency_budget_ms: None,
+        rerank_a: RerankTally::default(),
+        rerank_b: RerankTally::default(),
+        rows: vec![all.clone()],
+        strata: Vec::new(),
+        gain_shares: Vec::new(),
+    };
+    let before = report.render();
+    report.strata.push(StratumRow {
+        stratum: "session".into(),
+        row: all,
+    });
+    report.gain_shares.push(PairedShares {
+        target: "configured".into(),
+        split: Split::Confirm,
+        shares_a: BTreeMap::from([("session".to_string(), 0.5)]),
+        shares_b: BTreeMap::from([("session".to_string(), 0.3), ("article".to_string(), 0.4)]),
+    });
+    let after = report.render();
+    let added = after.strip_prefix(&before).expect("existing lines are unchanged");
+    assert!(added.contains("stratum session"), "{added}");
+    let arm_b = added.lines().find(|l| l.contains(" B ")).expect("arm B shares");
+    let cells: Vec<&str> = arm_b.split_whitespace().collect();
+    assert_eq!(cells, ["configured", "confirm", "B", "0.7000", "0.4000", "0.3000"]);
 }

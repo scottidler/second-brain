@@ -31,6 +31,8 @@ fn sample_report(calibration: Option<CalibrationPanel>, inconclusive: bool) -> E
                 rerank: None,
             },
         ],
+        strata: Vec::new(),
+        gain_shares: Vec::new(),
         lift_ndcg: 0.04,
         lift_recall: 0.04,
         lift_mrr: 0.03,
@@ -111,5 +113,30 @@ fn rerank_cell_names_off_ran_and_not_run() {
     assert_eq!(
         RerankTally::from_runs([Ran, FailedOpen, Disabled].into_iter()).cell(),
         "NOT RUN 2/3"
+    );
+}
+
+/// The per-type tables follow the existing report; the lines above them do not
+/// change.
+#[test]
+fn render_appends_the_per_type_tables() {
+    let mut r = sample_report(None, false);
+    let before = r.render();
+    r.strata.push(StratumModes {
+        stratum: "session".into(),
+        queries: 7,
+        modes: vec![r.modes[0].clone()],
+    });
+    r.gain_shares.push(ModeShares {
+        mode: "hybrid".into(),
+        shares: [("session".to_string(), 0.2), ("article".to_string(), 0.4)].into(),
+    });
+    let after = r.render();
+    let added = after.strip_prefix(&before).expect("existing lines are unchanged");
+    assert!(added.contains("stratum session (7 queries)"), "{added}");
+    let shares = added.lines().last().expect("share row");
+    assert_eq!(
+        shares.split_whitespace().collect::<Vec<_>>(),
+        ["hybrid", "0.6000", "0.4000", "0.2000"]
     );
 }

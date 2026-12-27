@@ -47,3 +47,27 @@ fn calibration_iterator_selects_only_labeled_queries() {
     let cal: Vec<&str> = q.calibration().map(|e| e.id.as_str()).collect();
     assert_eq!(cal, vec!["cal"]);
 }
+
+/// A stratum tag is a label on the query, not a search filter.
+#[test]
+fn load_moves_stratum_tags_out_of_the_search_filter() {
+    let f = write_tmp(
+        "queries:\n  - id: both\n    query: q\n    tags: [ai, stratum-session]\n  - id: only\n    query: q2\n    tags: [stratum-article, stratum-session]\n  - id: none\n    query: q3\n",
+    );
+    let q = Queries::load(f.path()).expect("load");
+    assert_eq!(q.queries[0].tags.as_deref(), Some(&["ai".to_string()][..]));
+    assert!(q.queries[0].strata.contains("session"));
+    assert_eq!(q.queries[1].tags, None, "no filter is left");
+    assert_eq!(q.queries[1].strata.len(), 2);
+    assert!(q.queries[2].strata.is_empty());
+    assert_eq!(q.strata().into_iter().collect::<Vec<_>>(), ["article", "session"]);
+}
+
+#[test]
+fn rejects_a_stratum_that_names_no_note_type() {
+    for tag in ["stratum-sesion", "stratum-Session", "stratum-"] {
+        let f = write_tmp(&format!("queries:\n  - id: typo\n    query: q\n    tags: [{tag}]\n"));
+        let err = format!("{:#}", Queries::load(f.path()).expect_err("must reject"));
+        assert!(err.contains("query typo") && err.contains(tag), "{err}");
+    }
+}

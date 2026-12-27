@@ -119,3 +119,63 @@ configured             confirm   0.8477  0.8398  -0.0080  [-0.0215, +0.0047]  10
 ### Tests proven to fail
 
 Documentation only. No test was added.
+
+## Phase 1: Per-type eval split and the stratum floor
+
+### Design decisions
+- Stratum tags live in the query's `tags:` key, as Phase 5 writes them. `oracle/src/eval/queries.rs:Queries::load` moves them to `EvalQuery::strata`. `tags:` is also the search filter, so leaving them there would filter every tagged query down to notes tagged `stratum-session`, which is none.
+- A `stratum-<type>` whose type is not a `NoteType` fails the load: `queries.rs:EvalQuery::split_strata`. A typo would otherwise shrink a stratum silently.
+- Stratum rows and shares are separate lists on both reports (`strata`, `gain_shares`), not a new field on `PairedRow`: `oracle/src/eval/stratum.rs`. The existing rows keep their type, order and text.
+- The floor is in `stratum.rs:summarize`, on top of `paired::summarize`. It applies to tune and confirm. `paired::verdict` is unchanged, so the all-query rows have no floor.
+- A paired stratum row's p95 is over that stratum's queries, the same way an all-query row's is over its split.
+- `note_type` is not in `content_hash`, so every cached judgment still hits: `oracle/src/eval.rs:judge_text`.
+- Indexed notes with an empty `type` get an `untyped` bucket, separate from `not-in-index`.
+
+### Deviations
+- The `not-in-index` bucket exists and is tested, but a complete run cannot fill it today. A pooled path that neither arm's index holds has no judge text, and `evaluate` fails the run on it. That rule is older than this phase and has its own test. The doc's 967 pairs are rows in the judgment cache, and the cache is only read for pooled paths.
+
+### Tradeoffs
+- Gain share is printed for all queries, not per stratum: the doc defines it per query over all types, and a second table per stratum would add 14 or more lines.
+- The golden bits in `per_type_rows_leave_every_paired_row_bit_identical` were printed by the pre-phase code (`d0866be`), vs comparing tagged and untagged runs of the new code, which would miss a change that moved both.
+
+### Open questions
+- On the `configured` target the Phase 0 estimate of the session stratum gives 29 paired confirm queries, one under the floor. For `vector`, `hybrid` and the graph modes it gives 28, because one tagged query has no relevant note in those pair pools. Paired n can be lower than the tag count, so Phase 5 should read n from the row.
+
+### Evidence
+
+**Replay of the Phase 0 paired run**, new code, copies of the same two arms and cache, exit 0. The query file was a scratch copy with `stratum-session` on the 64 queries Phase 0 estimated.
+
+- `fabric` was a stub that always fails, so no LLM call was possible. The cache has 40,862 rows before and after. The stub was called twice, both `fabric --version` from the CLI's startup check.
+- All 7 mode rows and 14 paired rows equal Phase 0's in every printed column except latency.
+- Session stratum, `configured`:
+
+```
+target                 split     nDCG A  nDCG B    delta              95% CI    n          MDD     p95 A     p95 B   verdict
+configured             tune      0.8257  0.8457  +0.0200  [-0.0040, +0.0465]   35       0.0373     850.7     799.4   hold   stratum session
+configured             confirm   0.8551  0.8482  -0.0068  [-0.0443, +0.0259]   29       0.0507     836.8     802.3   insufficient   stratum session
+```
+
+- Session gain share, `configured`, confirm split, all queries: 0.1453 of 0.8477 on arm A, 0.1468 of 0.8398 on arm B.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "a stratum member's sample leaves the all-query row", "file": "oracle/src/eval.rs", "old": "                all.push(score, latency);", "new": "                if q.strata.is_empty() { all.push(score, latency); }", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::per_type_rows_leave_every_paired_row_bit_identical"]},
+  {"break": "the floor is 29", "file": "oracle/src/eval/stratum.rs", "old": "STRATUM_MIN_N: usize = 30;", "new": "STRATUM_MIN_N: usize = 29;", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::stratum_of_29_is_insufficient_and_30_ships"]},
+  {"break": "the floor no longer blocks a ship", "file": "oracle/src/eval/stratum.rs", "old": "        row.verdict = Verdict::Insufficient;", "new": "        row.verdict = Verdict::Ship;", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::stratum::tests::floor_overrides_the_verdict_and_nothing_else", "eval::tests::stratum_of_29_is_insufficient_and_30_ships"]},
+  {"break": "the floor also blocks a stratum exactly at it", "file": "oracle/src/eval/stratum.rs", "old": "if row.n < STRATUM_MIN_N {", "new": "if row.n <= STRATUM_MIN_N {", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::stratum::tests::at_the_floor_the_ordinary_rule_decides", "eval::tests::stratum_of_29_is_insufficient_and_30_ships"]},
+  {"break": "stratum membership comes from the pool's note types", "file": "oracle/src/eval.rs", "old": ".filter(|(q, _)| q.strata.contains(*stratum))", "new": ".filter(|(_, run)| run.texts.values().any(|t| t.note_type == *stratum))", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::stratum_membership_is_the_tag_never_the_pool"]},
+  {"break": "a share is the raw DCG, not DCG over IDCG", "file": "oracle/src/eval/metrics.rs", "old": "+= dcg / idcg;", "new": "+= dcg;", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::metrics::tests::gain_shares_split_the_ndcg_and_drop_no_path", "eval::tests::per_type_gain_shares_sum_to_the_ndcg", "eval::stratum::tests::paired_shares_use_the_pair_pool"]},
+  {"break": "a query with no relevant note yields empty shares", "file": "oracle/src/eval/metrics.rs", "old": "        return None;\n    }\n    let mut shares", "new": "        return Some(TypeShares::new());\n    }\n    let mut shares", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::metrics::tests::gain_shares_are_none_without_a_relevant_note"]},
+  {"break": "mean shares are sums", "file": "oracle/src/eval/metrics.rs", "old": "share / per_query.len() as f64", "new": "*share", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::metrics::tests::mean_shares_count_an_absent_type_as_zero", "eval::tests::per_type_gain_shares_sum_to_the_ndcg"]},
+  {"break": "a path out of the index is folded into untyped", "file": "oracle/src/eval.rs", "old": "None => stratum::NOT_IN_INDEX,", "new": "None => stratum::UNTYPED,", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::a_pooled_path_out_of_the_index_has_its_own_bucket"]},
+  {"break": "the live path loses the note type", "file": "oracle/src/eval.rs", "old": "note_type: note.note_type,", "new": "note_type: String::new(),", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::tests::attach_texts_carries_the_type_outside_the_content_hash"]},
+  {"break": "stratum tags stay in the search filter", "file": "oracle/src/eval/queries.rs", "old": "        self.tags = (!filter.is_empty()).then_some(filter);", "new": "        self.tags = Some(strata.into_iter().chain(filter).collect());", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::queries::tests::load_moves_stratum_tags_out_of_the_search_filter"]},
+  {"break": "any casing of a type names a stratum", "file": "oracle/src/eval/queries.rs", "old": "Ok(ty) if ty.as_str() == name =>", "new": "Ok(_) =>", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::queries::tests::rejects_a_stratum_that_names_no_note_type"]},
+  {"break": "the pair pool keeps every judgment", "file": "oracle/src/eval/paired.rs", "old": ".filter(|(path, _)| pool.contains(path.as_str()))", "new": ".filter(|_| !pool.is_empty())", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::paired::tests::paired_pool_keeps_both_top_k_lists_and_nothing_else"]},
+  {"break": "arm B's share row prints arm A's shares", "file": "oracle/src/eval/paired.rs", "old": "(\"B\", &s.shares_b)", "new": "(\"B\", &s.shares_a)", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::paired::tests::render_appends_the_per_type_tables"]},
+  {"break": "the stratum header prints the mode count", "file": "oracle/src/eval/report.rs", "old": "s.stratum, s.queries", "new": "s.stratum, s.modes.len()", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::report::tests::render_appends_the_per_type_tables"]},
+  {"break": "a type the row never surfaced prints as zero", "file": "oracle/src/eval/stratum.rs", "old": "\"  {:>w$}\", \"-\"", "new": "\"  {:>w$}\", \"0\"", "run": "cargo test -p oracle --lib eval::", "tests": ["eval::stratum::tests::render_shares_dashes_a_type_the_row_never_surfaced"]}
+]
+```

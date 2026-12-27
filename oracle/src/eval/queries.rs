@@ -1,10 +1,14 @@
 //! The eval query set (`config/eval/queries.yml`) and its loader.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::str::FromStr;
 
 use eyre::{Context, Result, bail};
 use serde::Deserialize;
+use vault::schema::NoteType;
+
+use super::stratum::STRATUM_TAG_PREFIX;
 
 /// The full query set loaded from `queries.yml`.
 #[derive(Debug, Clone, Deserialize)]
@@ -22,9 +26,15 @@ pub struct EvalQuery {
     pub id: String,
     /// The search string.
     pub query: String,
-    /// Optional tags filter passed to search (OR across the list).
+    /// Optional tags filter passed to search (OR across the list). In the file
+    /// this key also carries `stratum-<type>` tags; [`Queries::load`] moves
+    /// those to `strata`, so they never reach the search filter.
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// Note types whose stratum this query belongs to, from its
+    /// `stratum-<type>` tags.
+    #[serde(skip)]
+    pub strata: BTreeSet<String>,
     /// Calibration marker. `None` = not a calibration query. `Some(map)` = a
     /// calibration query; the map is note-path -> graded human label (0..3) and
     /// may be empty while awaiting labels (filled via `--emit-calibration`).
@@ -32,14 +42,36 @@ pub struct EvalQuery {
     pub calibration: Option<BTreeMap<String, u8>>,
 }
 
+impl EvalQuery {
+    /// Move the `stratum-<type>` tags from `tags` to `strata`. A type that is
+    /// not a [`NoteType`] is an error, else a typo would shrink a stratum. A
+    /// filter left empty becomes `None`.
+    fn split_strata(&mut self) -> Result<()> {
+        let Some(tags) = self.tags.take() else {
+            return Ok(());
+        };
+        let (strata, filter): (Vec<String>, Vec<String>) =
+            tags.into_iter().partition(|t| t.starts_with(STRATUM_TAG_PREFIX));
+        for tag in &strata {
+            let name = &tag[STRATUM_TAG_PREFIX.len()..];
+            match NoteType::from_str(name) {
+                Ok(ty) if ty.as_str() == name => self.strata.insert(name.to_string()),
+                _ => bail!("query {}: tag {tag} names no note type", self.id),
+            };
+        }
+        self.tags = (!filter.is_empty()).then_some(filter);
+        Ok(())
+    }
+}
+
 impl Queries {
-    /// Load and validate the query set: parse YAML, reject duplicate ids and
-    /// out-of-range calibration scores.
+    /// Load and validate the query set: parse YAML, reject duplicate ids,
+    /// out-of-range calibration scores and unknown strata.
     pub fn load(path: &Path) -> Result<Self> {
         tracing::debug!(path = %path.display(), "Queries::load");
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading eval query set {}", path.display()))?;
-        let parsed: Queries =
+        let mut parsed: Queries =
             serde_yaml::from_str(&text).with_context(|| format!("parsing eval query set {}", path.display()))?;
 
         if parsed.queries.is_empty() {
@@ -60,8 +92,24 @@ impl Queries {
                 }
             }
         }
-        tracing::debug!(count = parsed.queries.len(), "Queries::load parsed");
+        for q in &mut parsed.queries {
+            q.split_strata()
+                .with_context(|| format!("in eval query set {}", path.display()))?;
+        }
+        tracing::debug!(
+            count = parsed.queries.len(),
+            strata = ?parsed.strata(),
+            "Queries::load parsed"
+        );
         Ok(parsed)
+    }
+
+    /// Every stratum any query belongs to.
+    pub fn strata(&self) -> BTreeSet<&str> {
+        self.queries
+            .iter()
+            .flat_map(|q| q.strata.iter().map(String::as_str))
+            .collect()
     }
 
     /// Calibration queries (marked with a `calibration:` key, labeled or not).

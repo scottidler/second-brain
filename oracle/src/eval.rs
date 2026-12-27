@@ -24,6 +24,7 @@ pub mod mine;
 pub mod paired;
 pub mod queries;
 pub mod report;
+pub mod stratum;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,6 +43,7 @@ pub use judge::{FabricJudge, RelevanceJudge};
 pub use paired::{PairedReport, PairedRow, Split, Verdict};
 pub use queries::{EvalQuery, Queries};
 pub use report::{AblationReport, CalibrationPanel, EvalReport, Latency, ModeReport, RerankTally};
+pub use stratum::{ModeShares, PairedShares, StratumModes, StratumRow};
 
 /// Fixed hop budget for graph modes during eval: 2 so 2-hop fact paths
 /// (`seed -> hub -> fact -> hub`) are exercised — the ablation needs this too.
@@ -108,6 +110,9 @@ impl Default for EvalOpts {
 #[derive(Debug, Clone)]
 pub struct JudgeText {
     pub title: String,
+    /// The note's `type`, for the per-type gain shares. Not part of
+    /// `content_hash`: the judge never sees it.
+    pub note_type: String,
     pub text: String,
     pub content_hash: String,
     pub truncated: bool,
@@ -126,6 +131,21 @@ pub struct QueryRun {
     /// The `configured` target's rerank stage; `None` when not recorded.
     pub rerank: Option<RerankRun>,
 }
+
+impl QueryRun {
+    /// The gain-share bucket of a pooled path: its note's type, or one of the
+    /// two named buckets, so no path is ever dropped from the shares.
+    fn bucket(&self, path: &str) -> &str {
+        match self.texts.get(path) {
+            None => stratum::NOT_IN_INDEX,
+            Some(jt) if jt.note_type.is_empty() => stratum::UNTYPED,
+            Some(jt) => &jt.note_type,
+        }
+    }
+}
+
+/// Per-query scores of each target.
+type ScoresByTarget = BTreeMap<String, Vec<metrics::QueryScores>>;
 
 /// Outcome of `run`: either the metrics report, or the path of the calibration
 /// sheet that was written (`--emit-calibration` mode).
@@ -313,6 +333,7 @@ fn judge_text(note: vault::search::NoteRow) -> JudgeText {
     let content_hash = cache::stable_hash(&format!("{}\n{}", note.title, text));
     JudgeText {
         title: note.title,
+        note_type: note.note_type,
         text,
         content_hash,
         truncated,
@@ -407,8 +428,11 @@ pub fn evaluate(
     opts: &EvalOpts,
 ) -> Result<EvalOutcome> {
     let labels = mode_labels();
-    let mut scores: BTreeMap<String, Vec<metrics::QueryScores>> =
-        labels.iter().map(|l| (l.clone(), Vec::new())).collect();
+    let empty: ScoresByTarget = labels.iter().map(|l| (l.clone(), Vec::new())).collect();
+    let mut stratum_scores: BTreeMap<&str, ScoresByTarget> =
+        queries.strata().into_iter().map(|s| (s, empty.clone())).collect();
+    let mut shares: BTreeMap<&str, Vec<metrics::TypeShares>> = BTreeMap::new();
+    let mut scores = empty;
     let mut fact_touched = 0usize;
     let mut total_judgments = 0usize;
     let mut truncated_judgments = 0usize;
@@ -504,6 +528,15 @@ pub fn evaluate(
         for (label, list) in &run.ranked {
             let qs = metrics::score_query(list, &legacy, opts.k as usize, judge::HIT_THRESHOLD);
             scores.entry(label.clone()).or_default().push(qs);
+            for stratum in &q.strata {
+                if let Some(by_target) = stratum_scores.get_mut(stratum.as_str()) {
+                    by_target.entry(label.clone()).or_default().push(qs);
+                }
+            }
+            shares
+                .entry(label)
+                .or_default()
+                .extend(metrics::gain_shares(list, &legacy, opts.k as usize, |p| run.bucket(p)));
         }
         per_query.push(judgments);
     }
@@ -535,13 +568,32 @@ pub fn evaluate(
         None => None,
     };
 
-    let modes: Vec<ModeReport> = labels
+    let modes = mode_reports(&labels, &scores, &runs.iter().collect::<Vec<_>>());
+    let strata = stratum_scores
         .iter()
-        .map(|label| ModeReport {
-            mode: label.clone(),
-            means: metrics::aggregate(&scores[label]),
-            latency: Latency::from_samples(runs.iter().filter_map(|r| r.latency_ms.get(label).copied()).collect()),
-            rerank: (label == CONFIGURED_LABEL).then(|| RerankTally::from_runs(runs.iter().filter_map(|r| r.rerank))),
+        .map(|(stratum, by_target)| {
+            let members: Vec<&QueryRun> = queries
+                .queries
+                .iter()
+                .zip(runs)
+                .filter(|(q, _)| q.strata.contains(*stratum))
+                .map(|(_, run)| run)
+                .collect();
+            StratumModes {
+                stratum: stratum.to_string(),
+                queries: members.len(),
+                modes: mode_reports(&labels, by_target, &members),
+            }
+        })
+        .collect();
+    let gain_shares = labels
+        .iter()
+        .filter_map(|label| {
+            let per_query = shares.get(label.as_str())?;
+            Some(ModeShares {
+                mode: label.clone(),
+                shares: metrics::mean_shares(per_query),
+            })
         })
         .collect();
     let gh = metrics::aggregate(&scores["graph-hybrid"]);
@@ -570,6 +622,8 @@ pub fn evaluate(
         judge_model: opts.judge_model.clone(),
         total_queries: queries.queries.len(),
         modes,
+        strata,
+        gain_shares,
         lift_ndcg: gh.ndcg - hy.ndcg,
         lift_recall: gh.recall - hy.recall,
         lift_mrr: gh.mrr - hy.mrr,
@@ -587,7 +641,21 @@ pub fn evaluate(
     Ok(EvalOutcome::Report(Box::new(report)))
 }
 
-/// Score every target on both arms, per split, on the target's own A∪B pool.
+/// One row per target over `runs`, whose scores are `scores`.
+fn mode_reports(labels: &[String], scores: &ScoresByTarget, runs: &[&QueryRun]) -> Vec<ModeReport> {
+    labels
+        .iter()
+        .map(|label| ModeReport {
+            mode: label.clone(),
+            means: metrics::aggregate(&scores[label]),
+            latency: Latency::from_samples(runs.iter().filter_map(|r| r.latency_ms.get(label).copied()).collect()),
+            rerank: (label == CONFIGURED_LABEL).then(|| RerankTally::from_runs(runs.iter().filter_map(|r| r.rerank))),
+        })
+        .collect()
+}
+
+/// Score every target on both arms, per split, on the target's own A∪B pool,
+/// over all queries and then over each stratum's.
 /// A target present on one arm only is a malformed run and fails loudly; a
 /// target absent from both (never true of a live run) contributes no pair.
 fn paired_report(
@@ -599,35 +667,68 @@ fn paired_report(
     opts: &EvalOpts,
 ) -> Result<PairedReport> {
     let k = opts.k as usize;
+    let strata = queries.strata();
     let mut rows = Vec::with_capacity(labels.len() * Split::ALL.len());
+    let mut stratum_rows = Vec::with_capacity(strata.len() * rows.capacity());
+    let mut gain_shares = Vec::with_capacity(rows.capacity());
     for label in labels {
         for split in Split::ALL {
-            let mut scores = Vec::new();
-            let mut lat_a = Vec::new();
-            let mut lat_b = Vec::new();
+            let mut all = PairedSamples::default();
+            let mut by_stratum: BTreeMap<&str, PairedSamples> =
+                strata.iter().map(|s| (*s, PairedSamples::default())).collect();
+            let (mut shares_a, mut shares_b) = (Vec::new(), Vec::new());
             for (i, q) in queries.queries.iter().enumerate() {
                 if Split::of(&q.id) != split {
                     continue;
                 }
                 let (a, b) = (&runs[i], &compare[i]);
-                lat_a.extend(a.latency_ms.get(label).copied());
-                lat_b.extend(b.latency_ms.get(label).copied());
-                match (a.ranked.get(label), b.ranked.get(label)) {
-                    (Some(la), Some(lb)) => scores.extend(paired::paired_ndcg(la, lb, &judgments[i], k)),
-                    (None, None) => {}
+                let score = match (a.ranked.get(label), b.ranked.get(label)) {
+                    (Some(la), Some(lb)) => {
+                        if let Some((sa, sb)) = stratum::paired_shares(la, lb, &judgments[i], k, |p| a.bucket(p)) {
+                            shares_a.push(sa);
+                            shares_b.push(sb);
+                        }
+                        paired::paired_ndcg(la, lb, &judgments[i], k)
+                    }
+                    (None, None) => None,
                     _ => bail!("query {}: target {label} ran on one arm only", q.id),
+                };
+                let latency = (a.latency_ms.get(label).copied(), b.latency_ms.get(label).copied());
+                all.push(score, latency);
+                for stratum in &q.strata {
+                    by_stratum.entry(stratum).or_default().push(score, latency);
                 }
             }
             rows.push(paired::summarize(
                 label,
                 split,
-                &scores,
-                lat_a,
-                lat_b,
+                &all.scores,
+                all.latency_a,
+                all.latency_b,
                 opts.latency_budget_ms,
             ));
+            stratum_rows.extend(by_stratum.into_iter().map(|(stratum, s)| {
+                stratum::summarize(
+                    stratum,
+                    label,
+                    split,
+                    &s.scores,
+                    s.latency_a,
+                    s.latency_b,
+                    opts.latency_budget_ms,
+                )
+            }));
+            if !shares_a.is_empty() {
+                gain_shares.push(PairedShares {
+                    target: label.clone(),
+                    split,
+                    shares_a: metrics::mean_shares(&shares_a),
+                    shares_b: metrics::mean_shares(&shares_b),
+                });
+            }
         }
     }
+    stratum_rows.sort_by(|a, b| a.stratum.cmp(&b.stratum));
     Ok(PairedReport {
         compare_db: opts.compare_db.as_ref().map(|p| p.display().to_string()),
         compare_config: opts.compare_config.as_ref().map(|p| p.display().to_string()),
@@ -635,7 +736,25 @@ fn paired_report(
         rerank_a: RerankTally::from_runs(runs.iter().filter_map(|r| r.rerank)),
         rerank_b: RerankTally::from_runs(compare.iter().filter_map(|r| r.rerank)),
         rows,
+        strata: stratum_rows,
+        gain_shares,
     })
+}
+
+/// The per-query samples behind one paired row.
+#[derive(Default)]
+struct PairedSamples {
+    scores: Vec<paired::PairedScore>,
+    latency_a: Vec<f64>,
+    latency_b: Vec<f64>,
+}
+
+impl PairedSamples {
+    fn push(&mut self, score: Option<paired::PairedScore>, latency: (Option<f64>, Option<f64>)) {
+        self.scores.extend(score);
+        self.latency_a.extend(latency.0);
+        self.latency_b.extend(latency.1);
+    }
 }
 
 #[cfg(test)]

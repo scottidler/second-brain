@@ -125,3 +125,45 @@ fn aggregate_ignores_excluded_queries() {
     assert_eq!(m.n_recall, 2);
     assert!((m.mrr - 0.5).abs() < 1e-9);
 }
+
+#[test]
+fn gain_shares_split_the_ndcg_and_drop_no_path() {
+    let j = judgments(&[("a", 3), ("b", 2), ("c", 1), ("gone", 2)]);
+    let ranked = paths(&["b", "gone", "x", "a", "c"]);
+    let bucket = |p: &str| match p {
+        "a" | "b" => "session",
+        "gone" => "not-in-index",
+        _ => "article",
+    };
+    let shares = gain_shares(&ranked, &j, 4, bucket).expect("relevant pool");
+    let names: Vec<&str> = shares.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        ["article", "not-in-index", "session"],
+        "an unjudged path still has a bucket"
+    );
+    assert_eq!(shares["article"], 0.0, "x earns nothing and c sits below k");
+    // gone: gain 3 at rank 2, over the all-type IDCG.
+    let want = 3.0 / 3f64.log2() / idcg_at_k(&j, 4);
+    assert!((shares["not-in-index"] - want).abs() < 1e-12);
+    let ndcg = ndcg_at_k(&ranked, &j, 4).expect("ndcg");
+    assert!((shares.values().sum::<f64>() - ndcg).abs() < 1e-9);
+}
+
+#[test]
+fn gain_shares_are_none_without_a_relevant_note() {
+    assert_eq!(
+        gain_shares(&paths(&["a"]), &judgments(&[("a", 0)]), 10, |_| "article"),
+        None
+    );
+}
+
+#[test]
+fn mean_shares_count_an_absent_type_as_zero() {
+    let one = TypeShares::from([("session".to_string(), 0.6), ("article".to_string(), 0.4)]);
+    let two = TypeShares::from([("article".to_string(), 0.5)]);
+    let means = mean_shares(&[one, two]);
+    assert!((means["session"] - 0.3).abs() < 1e-12, "{means:?}");
+    assert!((means["article"] - 0.45).abs() < 1e-12, "{means:?}");
+    assert!(mean_shares(&[]).is_empty());
+}

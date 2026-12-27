@@ -49,6 +49,7 @@ fn queries(n: usize) -> Queries {
                 id: format!("q{i}"),
                 query: format!("query {i}"),
                 tags: None,
+                strata: Default::default(),
                 calibration: None,
             })
             .collect(),

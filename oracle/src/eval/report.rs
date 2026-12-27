@@ -4,6 +4,7 @@
 
 use crate::eval::metrics::MetricMeans;
 use crate::eval::paired::PairedReport;
+use crate::eval::stratum::{self, ModeShares, StratumModes};
 use crate::server::RerankRun;
 
 /// Metrics for one search mode (or the ablation variant).
@@ -126,6 +127,11 @@ pub struct EvalReport {
     pub judge_model: String,
     pub total_queries: usize,
     pub modes: Vec<ModeReport>,
+    /// The same rows over the queries of each `stratum-<type>` tag. Empty when
+    /// no query carries one.
+    pub strata: Vec<StratumModes>,
+    /// Each target's nDCG split by note type.
+    pub gain_shares: Vec<ModeShares>,
     /// `graph-hybrid` minus `hybrid`.
     pub lift_ndcg: f64,
     pub lift_recall: f64,
@@ -137,6 +143,28 @@ pub struct EvalReport {
     /// The paired A/B table; `None` for a single-arm run. The rows above are
     /// always arm A on its own all-target pool.
     pub paired: Option<PairedReport>,
+}
+
+/// One table line, unterminated: the stratum rows share the mode table's
+/// columns.
+fn render_mode(m: &ModeReport) -> String {
+    let (p50, p95) = match m.latency.n {
+        0 => ("-".to_string(), "-".to_string()),
+        _ => (format!("{:.1}", m.latency.p50_ms), format!("{:.1}", m.latency.p95_ms)),
+    };
+    format!(
+        "{:<22} {:>8.4} {:>10.4} {:>8.4}   {:>4}/{:>3}/{:>3}   {:>9} {:>9}   {}",
+        m.mode,
+        m.means.ndcg,
+        m.means.recall,
+        m.means.mrr,
+        m.means.n_ndcg,
+        m.means.n_recall,
+        m.means.n_mrr,
+        p50,
+        p95,
+        m.rerank.map_or_else(|| "-".to_string(), |t| t.cell()),
+    )
 }
 
 impl EvalReport {
@@ -159,23 +187,7 @@ impl EvalReport {
         ));
         o.push_str(&format!("{}\n", "-".repeat(100)));
         for m in &self.modes {
-            let (p50, p95) = match m.latency.n {
-                0 => ("-".to_string(), "-".to_string()),
-                _ => (format!("{:.1}", m.latency.p50_ms), format!("{:.1}", m.latency.p95_ms)),
-            };
-            o.push_str(&format!(
-                "{:<22} {:>8.4} {:>10.4} {:>8.4}   {:>4}/{:>3}/{:>3}   {:>9} {:>9}   {}\n",
-                m.mode,
-                m.means.ndcg,
-                m.means.recall,
-                m.means.mrr,
-                m.means.n_ndcg,
-                m.means.n_recall,
-                m.means.n_mrr,
-                p50,
-                p95,
-                m.rerank.map_or_else(|| "-".to_string(), |t| t.cell()),
-            ));
+            o.push_str(&format!("{}\n", render_mode(m)));
         }
         for m in &self.modes {
             if let Some(t) = m.rerank
@@ -237,6 +249,21 @@ impl EvalReport {
                     "\ncalibration: UNCALIBRATED - no hand labels; judge unvalidated. Run --emit-calibration.\n",
                 );
             }
+        }
+        for s in &self.strata {
+            o.push_str(&format!("\nstratum {} ({} queries)\n", s.stratum, s.queries));
+            for m in &s.modes {
+                o.push_str(&format!("{}\n", render_mode(m)));
+            }
+        }
+        if !self.gain_shares.is_empty() {
+            o.push_str("\ngain share by note type (each row sums to that mode's nDCG@K)\n");
+            let rows: Vec<_> = self
+                .gain_shares
+                .iter()
+                .map(|s| (format!("{:<22}", s.mode), &s.shares))
+                .collect();
+            o.push_str(&stratum::render_shares(&format!("{:<22}", "mode"), &rows));
         }
         if let Some(paired) = &self.paired {
             o.push_str(&paired.render());

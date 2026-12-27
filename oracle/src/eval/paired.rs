@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use crate::eval::cache::fnv1a;
 use crate::eval::metrics::{self, Judgments};
 use crate::eval::report::{Latency, RerankTally};
+use crate::eval::stratum::{self, PairedShares, STRATUM_MIN_N, StratumRow};
 
 /// Bootstrap resamples per CI (pre-registered).
 pub const BOOTSTRAP_RESAMPLES: usize = 10_000;
@@ -78,22 +79,28 @@ pub struct PairedScore {
     pub ndcg_b: f64,
 }
 
-/// nDCG@k of `list_a` and `list_b` against the paired pool, the union of both
-/// lists' top `k`. Judgments outside that pool are ignored, so IDCG depends on
-/// this target's two lists only. `None` when the pool holds no relevant note
-/// (the query cannot discriminate the arms and is excluded from n).
-pub fn paired_ndcg(list_a: &[String], list_b: &[String], judgments: &Judgments, k: usize) -> Option<PairedScore> {
+/// The judgments of the paired pool: the union of both lists' top `k`.
+/// Judgments outside it are dropped, so IDCG depends on this target's two
+/// lists only.
+pub fn paired_pool(list_a: &[String], list_b: &[String], judgments: &Judgments, k: usize) -> Judgments {
     let pool: HashSet<&str> = list_a
         .iter()
         .take(k)
         .chain(list_b.iter().take(k))
         .map(String::as_str)
         .collect();
-    let pooled: Judgments = judgments
+    judgments
         .iter()
         .filter(|(path, _)| pool.contains(path.as_str()))
         .map(|(path, score)| (path.clone(), *score))
-        .collect();
+        .collect()
+}
+
+/// nDCG@k of `list_a` and `list_b` against [`paired_pool`]. `None` when the
+/// pool holds no relevant note (the query cannot discriminate the arms and is
+/// excluded from n).
+pub fn paired_ndcg(list_a: &[String], list_b: &[String], judgments: &Judgments, k: usize) -> Option<PairedScore> {
+    let pooled = paired_pool(list_a, list_b, judgments, k);
     let ndcg_a = metrics::ndcg_at_k(list_a, &pooled, k)?;
     let ndcg_b = metrics::ndcg_at_k(list_b, &pooled, k)?;
     Some(PairedScore { ndcg_a, ndcg_b })
@@ -239,6 +246,31 @@ pub struct PairedReport {
     pub rerank_a: RerankTally,
     pub rerank_b: RerankTally,
     pub rows: Vec<PairedRow>,
+    /// The same rows over the queries of each `stratum-<type>` tag, under the
+    /// stratum floor. Empty when no query carries one.
+    pub strata: Vec<StratumRow>,
+    /// Each target's nDCG split by note type, per split and arm.
+    pub gain_shares: Vec<PairedShares>,
+}
+
+/// One table line, unterminated: the stratum rows share the paired table's
+/// columns.
+fn render_row(r: &PairedRow) -> String {
+    let ms = |l: &Latency| if l.n == 0 { "-".to_string() } else { format!("{:.1}", l.p95_ms) };
+    format!(
+        "{:<22} {:<8} {:>7.4} {:>7.4} {:>+8.4} {:>19} {:>4} {:>12} {:>9} {:>9}   {}",
+        r.target,
+        r.split.label(),
+        r.ndcg_a,
+        r.ndcg_b,
+        r.delta,
+        format!("[{:+.4}, {:+.4}]", r.ci.0, r.ci.1),
+        r.n,
+        r.mdd.map_or_else(|| "insufficient".to_string(), |m| format!("{m:.4}")),
+        ms(&r.latency_a),
+        ms(&r.latency_b),
+        r.verdict.label(),
+    )
 }
 
 impl PairedReport {
@@ -279,21 +311,28 @@ impl PairedReport {
         ));
         o.push_str(&format!("{}\n", "-".repeat(126)));
         for r in &self.rows {
-            let ms = |l: &Latency| if l.n == 0 { "-".to_string() } else { format!("{:.1}", l.p95_ms) };
+            o.push_str(&format!("{}\n", render_row(r)));
+        }
+        if !self.strata.is_empty() {
             o.push_str(&format!(
-                "{:<22} {:<8} {:>7.4} {:>7.4} {:>+8.4} {:>19} {:>4} {:>12} {:>9} {:>9}   {}\n",
-                r.target,
-                r.split.label(),
-                r.ndcg_a,
-                r.ndcg_b,
-                r.delta,
-                format!("[{:+.4}, {:+.4}]", r.ci.0, r.ci.1),
-                r.n,
-                r.mdd.map_or_else(|| "insufficient".to_string(), |m| format!("{m:.4}")),
-                ms(&r.latency_a),
-                ms(&r.latency_b),
-                r.verdict.label(),
+                "\npaired strata (same columns, queries tagged stratum-<type>; under {STRATUM_MIN_N} paired queries is insufficient)\n"
             ));
+            for s in &self.strata {
+                o.push_str(&format!("{}   stratum {}\n", render_row(&s.row), s.stratum));
+            }
+        }
+        if !self.gain_shares.is_empty() {
+            o.push_str("\npaired gain share by note type (each row sums to that arm's nDCG)\n");
+            let label = |target: &str, split: &str, arm: &str| format!("{target:<22} {split:<8} {arm:<3}");
+            let rows: Vec<_> = self
+                .gain_shares
+                .iter()
+                .flat_map(|s| {
+                    [("A", &s.shares_a), ("B", &s.shares_b)]
+                        .map(|(arm, shares)| (label(&s.target, s.split.label(), arm), shares))
+                })
+                .collect();
+            o.push_str(&stratum::render_shares(&label("target", "split", "arm"), &rows));
         }
         o
     }

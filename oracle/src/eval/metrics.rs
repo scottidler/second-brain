@@ -5,10 +5,14 @@
 //! the graded relevance (`0..=MAX_SCORE`) of every note in a query's pool; a
 //! note absent from the map is treated as relevance `0`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Per-query graded relevance: vault-relative note path -> score `0..=3`.
 pub type Judgments = HashMap<String, u8>;
+
+/// nDCG split by the type of the note that earned it: type -> share. The
+/// shares sum to the nDCG.
+pub type TypeShares = BTreeMap<String, f64>;
 
 /// Union of every mode's ranked list, deduped, sorted for determinism. This is
 /// the set of `(query, note)` pairs that must be judged (TREC-style pooling).
@@ -68,6 +72,37 @@ pub fn ndcg_at_k(ranked: &[String], j: &Judgments, k: usize) -> Option<f64> {
         return None;
     }
     Some(dcg_at_k(ranked, j, k) / idcg)
+}
+
+/// nDCG@k split by note type: per type `DCG_T / IDCG_all`. Every top-`k` path
+/// lands in the bucket `bucket` names, gain or no gain, so none is dropped and
+/// the shares sum to [`ndcg_at_k`]. `None` when IDCG is 0, as there.
+pub fn gain_shares<'a>(
+    ranked: &[String],
+    j: &Judgments,
+    k: usize,
+    bucket: impl Fn(&str) -> &'a str,
+) -> Option<TypeShares> {
+    let idcg = idcg_at_k(j, k);
+    if idcg == 0.0 {
+        return None;
+    }
+    let mut shares = TypeShares::new();
+    for (i, path) in ranked.iter().take(k).enumerate() {
+        let dcg = gain(j.get(path).copied().unwrap_or(0)) * discount(i + 1);
+        *shares.entry(bucket(path).to_string()).or_default() += dcg / idcg;
+    }
+    Some(shares)
+}
+
+/// Mean share per type over the scored queries. A type absent from a query
+/// counts as 0 there, so the means sum to the mean nDCG.
+pub fn mean_shares(per_query: &[TypeShares]) -> TypeShares {
+    let mut means = TypeShares::new();
+    for (ty, share) in per_query.iter().flatten() {
+        *means.entry(ty.clone()).or_default() += share / per_query.len() as f64;
+    }
+    means
 }
 
 /// Total notes in the pool judged at/above `threshold` (the relevant set).
