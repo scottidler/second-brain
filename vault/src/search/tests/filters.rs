@@ -60,7 +60,7 @@ fn paths(rows: Vec<NoteRow>) -> Vec<String> {
 #[test]
 fn search_filter_all_set_has_exact_sql_and_params() {
     let tags = two_tags();
-    let f = search_filter("zebra", Some(&tags), true, Some("article"), Some("active"));
+    let f = search_filter("zebra", Some(&tags), true, &["article"], Some("active"));
     assert_eq!(
         f.sql,
         "SELECT n.path, n.title, n.note_type, n.origin, n.status, n.date, n.tags, n.source, n.creator, n.body, n.summary, n.trace, n.ingested, n.trace_expires
@@ -195,7 +195,7 @@ fn every_builder_binds_exactly_its_params() {
     let tags = two_tags();
     assert_binds(
         &index,
-        &search_filter("zebra", Some(&tags), true, Some("article"), Some("active")),
+        &search_filter("zebra", Some(&tags), true, &["article"], Some("active")),
     );
     assert_binds(
         &index,
@@ -231,6 +231,25 @@ fn search_all_filters_positive_and_each_filter_negative() {
     assert!(hit(Some(&other), true, Some("article"), Some("active")).is_empty());
     assert!(hit(Some(&tags), true, Some("video"), Some("active")).is_empty());
     assert!(hit(Some(&tags), true, Some("article"), Some("draft")).is_empty());
+}
+
+#[test]
+fn search_types_takes_any_of_the_types_and_an_empty_list_is_every_type() {
+    let index = SearchIndex::open_memory().expect("open");
+    seed(&index);
+    let hit = |types: &[&str]| {
+        let mut got = paths(
+            index
+                .search_types("zebra", None, false, types, None, None)
+                .expect("search"),
+        );
+        got.sort();
+        got
+    };
+    assert_eq!(hit(&["video"]), ["n/miss.md"]);
+    assert_eq!(hit(&["video", "article"]), ["n/hit.md", "n/miss.md"]);
+    assert_eq!(hit(&[]), ["n/hit.md", "n/miss.md"]);
+    assert!(hit(&["session", "meeting"]).is_empty());
 }
 
 #[test]

@@ -385,3 +385,30 @@ fn rerank_extra_graph_defaults_off_and_parses() {
         assert!(serde_yaml::from_str::<Config>(bad).is_err(), "{bad:?} must be rejected");
     }
 }
+
+#[test]
+fn rerank_extra_bm25_defaults_off_and_parses() {
+    for yaml in ["", "retrieval:\n  rerank:\n    extra: {bm25: {}}"] {
+        let cfg: Config = serde_yaml::from_str(yaml).expect("loads");
+        let bm25 = &cfg.retrieval.rerank.extra.bm25;
+        assert!(!bm25.enabled, "{yaml:?}");
+        assert_eq!((bm25.n, bm25.mode), (10, ExtraMode::Substitute), "{yaml:?}");
+        assert_eq!(bm25.note_types, [NoteType::Session], "{yaml:?}");
+    }
+
+    let cfg: Config = serde_yaml::from_str(
+        "retrieval:\n  rerank:\n    extra:\n      bm25: {enabled: true, n: 5, mode: additive, note-types: [session, meeting]}\n",
+    )
+    .expect("full block loads");
+    let extra = &cfg.retrieval.rerank.extra;
+    assert!(extra.bm25.enabled && !extra.graph.enabled);
+    assert_eq!((extra.bm25.n, extra.bm25.mode), (5, ExtraMode::Additive));
+    assert_eq!(extra.bm25.note_types, [NoteType::Session, NoteType::Meeting]);
+
+    for bad in [
+        "retrieval:\n  rerank:\n    extra: {bm25: {note_types: [session]}}",
+        "retrieval:\n  rerank:\n    extra: {bm25: {note-types: [sesion]}}",
+    ] {
+        assert!(serde_yaml::from_str::<Config>(bad).is_err(), "{bad:?} must be rejected");
+    }
+}

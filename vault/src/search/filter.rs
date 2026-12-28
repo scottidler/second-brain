@@ -45,6 +45,21 @@ impl Filter {
         self
     }
 
+    /// The column holds any of `values`; a no-op on an empty list, like an
+    /// empty tag list in [`and_tags`](Self::and_tags).
+    pub fn and_in(mut self, column: &str, values: &[&str]) -> Self {
+        match values {
+            [] => self,
+            [one] => self.and_eq(column, Some(one)),
+            _ => {
+                let list = vec!["?"; values.len()].join(", ");
+                self.sql.push_str(&format!(" AND {column} IN ({list})"));
+                self.params.extend(values.iter().map(|v| Value::Text(v.to_string())));
+                self
+            }
+        }
+    }
+
     /// Append a `tags` filter against the `note_tags` facet so it is an index
     /// lookup rather than a JSON scan.
     ///

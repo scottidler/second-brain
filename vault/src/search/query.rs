@@ -22,12 +22,26 @@ impl super::SearchIndex {
         status: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<NoteRow>> {
+        self.search_types(query, tags, tags_all, note_type.as_slice(), status, limit)
+    }
+
+    /// [`search`](Self::search) over any of `note_types`, in one ranked list.
+    /// An empty list is every type.
+    pub fn search_types(
+        &self,
+        query: &str,
+        tags: Option<&[String]>,
+        tags_all: bool,
+        note_types: &[&str],
+        status: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<NoteRow>> {
         log::debug!(
-            "search::search: query={query} tags={tags:?} tags_all={tags_all} note_type={note_type:?} status={status:?} limit={limit:?}"
+            "search::search_types: query={query} tags={tags:?} tags_all={tags_all} note_types={note_types:?} status={status:?} limit={limit:?}"
         );
         let limit = limit.unwrap_or(20);
 
-        let f = search_filter(query, tags, tags_all, note_type, status).then(&format!(" ORDER BY rank LIMIT {limit}"));
+        let f = search_filter(query, tags, tags_all, note_types, status).then(&format!(" ORDER BY rank LIMIT {limit}"));
 
         let mut stmt = self.conn.prepare(&f.sql)?;
         // Collect with propagation, NOT `filter_map(warn_row)`: sqlite reports a
@@ -251,12 +265,12 @@ pub(super) fn search_filter(
     query: &str,
     tags: Option<&[String]>,
     tags_all: bool,
-    note_type: Option<&str>,
+    note_types: &[&str],
     status: Option<&str>,
 ) -> Filter {
     Filter::new(SEARCH_SELECT, vec![Value::Text(query.to_string())])
         .and_tags("n", tags, tags_all)
-        .and_eq("n.note_type", note_type)
+        .and_in("n.note_type", note_types)
         .and_eq("n.status", status)
         .and_not_tombstone("n.path")
 }

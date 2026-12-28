@@ -3,6 +3,7 @@
 use eyre::{Result, WrapErr};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use vault::schema::NoteType;
 use vault::search::KindOffsets;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -339,11 +340,14 @@ pub struct RerankConfig {
 }
 
 /// The sources of extra rerank candidates (`retrieval.rerank.extra`). Off by
-/// default, and inert whenever the rerank stage does not run.
+/// default, and inert whenever the rerank stage does not run. With both on, the
+/// graph notes take the earlier slots, and each source keeps its own `mode`:
+/// the pair count grows by the additive notes only.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
 pub struct RerankExtraConfig {
     pub graph: GraphExtra,
+    pub bm25: Bm25Extra,
 }
 
 /// How extra candidates enter the rerank input.
@@ -378,6 +382,30 @@ impl Default for GraphExtra {
             n: 10,
             mode: ExtraMode::Substitute,
             edge_kinds: default_edge_kinds(),
+        }
+    }
+}
+
+/// Keyword matches the fused head lacks, best BM25 rank first. It searches with
+/// the caller's own words, whether or not `retrieval.methods.bm25` is enabled.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct Bm25Extra {
+    pub enabled: bool,
+    /// Most candidates the source proposes per query.
+    pub n: u32,
+    pub mode: ExtraMode,
+    /// Note types to propose. Empty proposes every type.
+    pub note_types: Vec<NoteType>,
+}
+
+impl Default for Bm25Extra {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            n: 10,
+            mode: ExtraMode::Substitute,
+            note_types: vec![NoteType::Session],
         }
     }
 }

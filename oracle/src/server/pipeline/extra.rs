@@ -8,6 +8,7 @@ use crate::config::{ExtraMode, RetrievalConfig};
 use rmcp::ErrorData as McpError;
 use std::collections::HashSet;
 use tracing::debug;
+use vault::schema::NoteType;
 use vault::search::SearchIndex;
 
 /// What one enabled source proposes, best first.
@@ -61,16 +62,28 @@ impl RerankInput {
     }
 }
 
+/// The note types a source limited to `configured` may propose when the caller
+/// filters on `requested`. An empty list is every type; `None` means the two
+/// exclude each other and the source has nothing to propose.
+fn proposable_types<'a>(configured: &[NoteType], requested: Option<&'a str>) -> Option<Vec<&'a str>> {
+    match requested {
+        None => Some(configured.iter().map(NoteType::as_str).collect()),
+        Some(t) => (configured.is_empty() || configured.iter().any(|c| c.as_str() == t)).then(|| vec![t]),
+    }
+}
+
 impl OracleMcpServer {
     /// What each enabled source of `retrieval.rerank.extra` proposes for this
     /// query, in slot order. The caller's filters apply to every proposal. The
     /// graph source is PPR seeded from the fused head, with the `ppr-*` and
-    /// `min-edge-weight` keys of `retrieval.methods.graph`.
+    /// `min-edge-weight` keys of `retrieval.methods.graph`. The bm25 source is
+    /// the best keyword matches of its own note types outside the fused head.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extra_candidates(
         &self,
         db: &SearchIndex,
         cfg: &RetrievalConfig,
+        query: &str,
         fused: &[String],
         tags: Option<&[String]>,
         tags_all: bool,
@@ -98,6 +111,20 @@ impl OracleMcpServer {
                 paths,
                 mode: graph.mode,
             });
+        }
+        let bm25 = &cfg.rerank.extra.bm25;
+        // FTS5 rejects an empty expression, and a blank query matches nothing.
+        if bm25.enabled
+            && !query.trim().is_empty()
+            && let Some(note_types) = proposable_types(&bm25.note_types, note_type)
+        {
+            // The head can hold at most `head.len()` of the matches.
+            let depth = bm25.n.saturating_add(head.len() as u32);
+            let mut paths = self.bm25_paths(db, query, tags, tags_all, &note_types, status, depth)?;
+            paths.retain(|p| !head.contains(p));
+            paths.truncate(bm25.n as usize);
+            debug!(proposed = paths.len(), mode = ?bm25.mode, "extra_candidates: bm25");
+            extras.push(ExtraCandidates { paths, mode: bm25.mode });
         }
         Ok(extras)
     }

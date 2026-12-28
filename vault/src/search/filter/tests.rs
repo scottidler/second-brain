@@ -23,6 +23,16 @@ fn and_eq_none_is_a_no_op() {
 }
 
 #[test]
+fn and_in_matches_any_value_and_an_empty_list_is_no_filter() {
+    let sql = |values: &[&str]| Filter::new("W", vec![]).and_in("n.note_type", values);
+    assert_eq!(sql(&[]).sql, "W");
+    assert_eq!(sql(&["session"]).sql, "W AND n.note_type = ?");
+    let two = sql(&["session", "article"]);
+    assert_eq!(two.sql, "W AND n.note_type IN (?, ?)");
+    assert_eq!(two.params, vec![text("session"), text("article")]);
+}
+
+#[test]
 fn and_cmp_uses_the_given_operator() {
     let f = Filter::new("W", vec![])
         .and_cmp("date", ">=", Some("2026-01-01"))

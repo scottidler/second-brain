@@ -541,3 +541,87 @@ configured             confirm   0.8373  0.8438  +0.0066  [-0.0090, +0.0219]   8
   {"break": "an unknown key of the source is accepted", "file": "oracle/src/config.rs", "old": "default, deny_unknown_fields)]\npub struct GraphExtra", "new": "default)]\npub struct GraphExtra", "run": "cargo test -p oracle --lib config::tests::rerank_extra", "tests": ["config::tests::rerank_extra_graph_defaults_off_and_parses"]}
 ]
 ```
+
+## Phase 7: Session lane
+
+### Arms and rules, written before any run
+- **7a**: Phase 5's index against the same index plus session claim rows. One arm, no tuning.
+- **7b**: today's defaults against `extra.bm25: {enabled: true, n: 10, mode: substitute, note-types: [session]}`, the doc's default setting. One arm. The doc gives no 7b grid, so there is no sweep, and the tune rows are reported but pick nothing.
+- Both decide on the session-stratum confirm row of `configured`: at least 30 paired queries, CI lower bound above 0, p95 within 1500 ms. The guard is the all-query confirm CI lower bound above -0.02.
+- 7b's arm A holds the session claim rows only if 7a ships.
+
+### Design decisions
+- A caller's `type` filter narrows `note-types`, and a type outside the list gets no proposals: `oracle/src/server/pipeline/extra.rs:proposable_types`. An empty `note-types` is every type, as an empty `edge-kinds` is every kind.
+- **Two sources, two modes**: this is allowed, not an error. Each source keeps its own `mode`, graph notes take the earlier slots, and only the additive notes raise the pair count. All four combinations are tested through the whole pipeline.
+- The source searches past the head: it asks for `n` plus the head's length, then drops the head. A head full of keyword matches cannot use up the slots.
+- `note-types` parses into `NoteType`, so a misspelled type fails the load.
+- Several types share one BM25 ranking: `vault/src/search/query.rs:search_types`. `search` is the one-type case of it, with the same SQL as before.
+- The source uses the caller's own words, not the query-transform variants, as rerank does.
+- A blank query proposes nothing. FTS5 rejects an empty expression, and an optional source must not fail a search that works without it.
+
+### Deviations
+- `embed.claim-types`, the stale-target predicate and the claim extension of `remove_out_of_scope_embeddings` were not built. 7a did not ship, and the doc says to build nothing then.
+- `extra_candidates` takes the query text as well. Phase 6's source needed only the head.
+
+### Tradeoffs
+- One `bm25` arm at the doc's default vs a sweep: the doc gives no grid, and a sweep added now would not be pre-registered.
+
+### Open questions
+- `bm25_paths` joins the words of a query with AND, so the source had a session note to propose on at most 14 of the 41 confirm session queries. The 7b delta is positive and its CI lower bound is just under 0. A source that joins them with OR would reach more queries. That is a different arm, and it was not measured.
+
+### Verdicts
+
+| arm | row | nDCG A | nDCG B | delta | 95% CI | n | MDD | p95 A | p95 B | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 7a | **session confirm** (decides) | 0.8303 | 0.8320 | +0.0017 | [-0.0257, +0.0267] | 41 | 0.0380 | 803.6 | 760.8 | **hold** |
+| 7a | all confirm (guard) | 0.8318 | 0.8281 | -0.0038 | [-0.0145, +0.0064] | 133 | 0.0150 | 800.9 | 776.4 | guard passes |
+| 7a | session tune | 0.8545 | 0.8637 | +0.0091 | [-0.0083, +0.0287] | 40 | 0.0266 | 805.0 | 784.4 | |
+| 7a | all tune | 0.8186 | 0.8252 | +0.0066 | [-0.0061, +0.0192] | 161 | 0.0180 | 797.9 | 784.6 | |
+| 7b | **session confirm** (decides) | 0.8280 | 0.8385 | +0.0105 | [-0.0017, +0.0278] | 41 | 0.0220 | 793.6 | 768.1 | **hold** |
+| 7b | all confirm (guard) | 0.8274 | 0.8382 | +0.0108 | [-0.0000, +0.0287] | 134 | 0.0219 | 784.0 | 775.3 | guard passes |
+| 7b | session tune | 0.8993 | 0.9052 | +0.0059 | [+0.0000, +0.0139] | 40 | 0.0099 | 800.0 | 812.9 | |
+| 7b | all tune | 0.8475 | 0.8489 | +0.0015 | [-0.0000, +0.0035] | 159 | 0.0025 | 795.0 | 807.1 | |
+
+- Both are `hold`: neither session confirm CI lower bound is above 0. Both clear the floor of 30, the -0.02 guard and the 1500 ms budget. No default changes, and Phase 8's arm A is still today's defaults.
+- nDCG A differs between the arms because each pair is scored on its own pool.
+- The confirm split decides five verdicts in this doc, so the chance of one false `ship` is higher than for one test.
+
+### Evidence
+
+Both arms ran on copies of the Phase 5 snapshot (sha256 `262f0531...171d0d`), 342 queries, `latency-budget-ms: 60000` in both arms, `--latency-budget-ms 1500`, one at a time. Judge pin read right before each run: `Model: claude-sonnet-5`. Each exited 0 with 0 pooled notes unjudged, 0 WARN or ERROR lines, and rerank ran 342/342 on both sides. `$P7` = `/media/saidler/4tb/claude-tmp/claude-1000/s/016336041387/scratchpad/phase7`.
+
+**7a, session claims**
+- 15:17:59 PST, Phase 6's binary. Claims embedded on arm B by Phase 0's procedure: `scanned=3224 embedded=3749 skipped_empty=0 failed=0`. The 2,506 non-session claim rows were deleted. Census after: `claim|2|1243|732`, `summary|1|5414|5414`, `transcript-chunk|2|31363|2298`.
+- `judgments: 8252 total, 0 from truncated bodies`. 199 new judge calls.
+- Claims moved the raw `vector` target more on the session stratum (tune +0.0480, confirm +0.0216, both `hold`) than they moved `configured`, which reranks.
+- The article stratum fell on confirm: -0.0138, 95% CI [-0.0295, -0.0016], n 55. It decides nothing here, but it is a cost of the arm.
+- Compiles for 7b started only after retrieval had finished and judging had begun, so no latency above overlaps one.
+
+**7b, bm25 source**
+- 15:42:03 to 16:03:34 PST, a release build of this phase's code, arm A on today's defaults.
+- `judgments: 7657 total, 0 from truncated bodies`. 9 new judge calls.
+- Queries whose words all match at least one session note: 26 of 151 on confirm (14 of 41 in the session stratum), 19 of 191 on tune (9 of 40). The arm cannot change any other query.
+- The other six targets have a delta of exactly 0 on both splits. They do not read this config.
+
+**Judge calls**: 208 new, 199 in 7a and 9 in 7b. The grown cache, where Phase 8 starts, is `$P7/eval-cache-final.db`.
+
+**Live state**: no live index, config, vault file or daemon was changed. The query set's sha256 is the same before and after.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "an off bm25 source still proposes", "file": "oracle/src/server/pipeline/extra.rs", "old": "if bm25.enabled\n", "new": "if true\n", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::rankings_are_bit_identical_with_every_source_off"]},
+  {"break": "the bm25 source never proposes", "file": "oracle/src/server/pipeline/extra.rs", "old": "if bm25.enabled\n", "new": "if false\n", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_session_note_outside_the_vector_head_reaches_the_rerank_input", "server::pipeline::tests::extra::two_sources_with_different_modes_each_keep_their_own", "server::pipeline::tests::extra::the_bm25_source_proposes_its_best_n_the_head_lacks", "server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_bm25_extras"]},
+  {"break": "the bm25 source ignores its note types", "file": "oracle/src/server/pipeline/extra.rs", "old": "proposable_types(&bm25.note_types, note_type)", "new": "proposable_types(&[], note_type)", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::a_session_note_outside_the_vector_head_reaches_the_rerank_input", "server::pipeline::tests::extra::the_bm25_source_proposes_its_best_n_the_head_lacks"]},
+  {"break": "head notes use up the bm25 slots", "file": "oracle/src/server/pipeline/extra.rs", "old": "bm25.n.saturating_add(head.len() as u32)", "new": "bm25.n", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_bm25_source_proposes_its_best_n_the_head_lacks"]},
+  {"break": "the bm25 source proposes head notes", "file": "oracle/src/server/pipeline/extra.rs", "old": "paths.retain(|p| !head.contains(p));", "new": "", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_bm25_source_proposes_its_best_n_the_head_lacks"]},
+  {"break": "the bm25 source takes the graph source's mode", "file": "oracle/src/server/pipeline/extra.rs", "old": "mode: bm25.mode }", "new": "mode: graph.mode }", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::two_sources_with_different_modes_each_keep_their_own"]},
+  {"break": "bm25 extras ignore the caller's filters", "file": "oracle/src/server/pipeline/extra.rs", "old": "self.bm25_paths(db, query, tags, tags_all, &note_types, status, depth)", "new": "self.bm25_paths(db, query, tags.filter(|_| false), tags_all, &note_types, status.filter(|_| false), depth)", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_bm25_extras"]},
+  {"break": "bm25 reaches tombstones", "file": "vault/src/search/query.rs", "old": ".and_not_tombstone(\"n.path\")", "new": "", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_callers_filters_and_the_tombstone_rule_apply_to_bm25_extras"]},
+  {"break": "a blank query reaches fts5", "file": "oracle/src/server/pipeline/extra.rs", "old": "&& !query.trim().is_empty()", "new": "&& query.len() < usize::MAX", "run": "cargo test -p oracle --lib pipeline::tests::extra", "tests": ["server::pipeline::tests::extra::the_bm25_source_proposes_its_best_n_the_head_lacks"]},
+  {"break": "the bm25 source is on by default", "file": "oracle/src/config.rs", "old": "enabled: false,\n            n: 10,\n            mode: ExtraMode::Substitute,\n            note_types", "new": "enabled: true,\n            n: 10,\n            mode: ExtraMode::Substitute,\n            note_types", "run": "cargo test -p oracle --lib config::tests::rerank_extra", "tests": ["config::tests::rerank_extra_bm25_defaults_off_and_parses"]},
+  {"break": "an unknown key of the bm25 source is accepted", "file": "oracle/src/config.rs", "old": "default, deny_unknown_fields)]\npub struct Bm25Extra", "new": "default)]\npub struct Bm25Extra", "run": "cargo test -p oracle --lib config::tests::rerank_extra", "tests": ["config::tests::rerank_extra_bm25_defaults_off_and_parses"]},
+  {"break": "a type list leaves its own types out", "file": "vault/src/search/filter.rs", "old": " AND {column} IN ({list})", "new": " AND {column} NOT IN ({list})", "run": "cargo test -p vault --features search --lib search::", "tests": ["search::filter::tests::and_in_matches_any_value_and_an_empty_list_is_no_filter", "search::tests::filters::search_types_takes_any_of_the_types_and_an_empty_list_is_every_type"]}
+]
+```

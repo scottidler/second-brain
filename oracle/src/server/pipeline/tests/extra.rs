@@ -1,9 +1,10 @@
-//! Extra rerank candidates: how they enter the rerank input, what the graph
-//! source proposes, and that an off source changes nothing.
+//! Extra rerank candidates: how they enter the rerank input, what each source
+//! proposes, and that an off source changes nothing.
 
 use super::*;
-use crate::config::{ExtraMode, GraphExtra};
+use crate::config::{Bm25Extra, ExtraMode, GraphExtra};
 use std::sync::Mutex;
+use vault::schema::NoteType;
 
 /// Not embedded and not enabled in bm25, so only an edge reaches it.
 const ANSWER: &str = "notes/answer.md";
@@ -60,6 +61,22 @@ fn graph_extra(n: u32, mode: ExtraMode) -> GraphExtra {
     }
 }
 
+/// Vector-only retrieval, reranked within any budget, with the bm25 source set.
+fn retrieval_with_bm25(bm25: Bm25Extra) -> RetrievalConfig {
+    let mut retrieval = retrieval_with_extra(GraphExtra::default());
+    retrieval.rerank.extra.bm25 = bm25;
+    retrieval
+}
+
+fn bm25_extra(n: u32, mode: ExtraMode, note_types: &[NoteType]) -> Bm25Extra {
+    Bm25Extra {
+        enabled: true,
+        n,
+        mode,
+        note_types: note_types.to_vec(),
+    }
+}
+
 /// The sixty-match fixture plus [`ANSWER`], linked from every match.
 fn answer_index() -> SearchIndex {
     let mut db = limit_index(true);
@@ -100,9 +117,19 @@ fn rankings_are_bit_identical_with_every_source_off() {
         mode: ExtraMode::Additive,
         edge_kinds: vec![],
     };
-    for graph in [GraphExtra::default(), off_but_set] {
-        let server =
-            limit_server(limit_index(true), retrieval_with_extra(graph)).with_reranker(Arc::new(MockReranker::new()));
+    let bm25_off_but_set = Bm25Extra {
+        enabled: false,
+        ..bm25_extra(5, ExtraMode::Additive, &[])
+    };
+    for (graph, bm25) in [
+        (GraphExtra::default(), Bm25Extra::default()),
+        (off_but_set, bm25_off_but_set),
+    ] {
+        let db = limit_index(true);
+        add_note(&db, "notes/keyword.md", "session", "zebra filler1 filler3");
+        let mut retrieval = retrieval_with_extra(graph);
+        retrieval.rerank.extra.bm25 = bm25;
+        let server = limit_server(db, retrieval).with_reranker(Arc::new(MockReranker::new()));
         let got = run(&server, "zebra filler1 filler3", 60);
         assert_eq!(row_paths(&got), expected);
         assert_eq!(got.rerank_top_score.map(f32::to_bits), Some(1_073_741_824));
@@ -286,7 +313,7 @@ fn the_graph_source_proposes_its_best_n_over_its_own_edge_kinds() {
             ..graph_extra(n, ExtraMode::Substitute)
         };
         let mut extras = server
-            .extra_candidates(&guard, &cfg, &seeds, None, false, None, None)
+            .extra_candidates(&guard, &cfg, "zebra", &seeds, None, false, None, None)
             .expect("extras");
         assert_eq!(extras.len(), 1);
         extras.remove(0).paths
@@ -335,5 +362,174 @@ fn substitutes_fill_free_slots_first_and_never_exceed_input_k() {
             rest: paths(&["a", "b", "c"]),
         },
         "more substitutes than slots"
+    );
+}
+
+/// A note with no vector and no edge.
+fn add_note(db: &SearchIndex, path: &str, note_type: &str, text: &str) {
+    db.insert_test_note_full(path, note_type, text, text, 100)
+        .expect("note");
+}
+
+/// Every one of the sixty embedded notes outranks a note with no vector, so
+/// only the bm25 source can put it in front of the reranker.
+#[test]
+fn a_session_note_outside_the_vector_head_reaches_the_rerank_input() {
+    let served = |bm25: Bm25Extra| {
+        let db = limit_index(false);
+        add_note(&db, ANSWER, "session", ANSWER_QUERY);
+        let reranker = Arc::new(CountingReranker::default());
+        let server = limit_server(db, retrieval_with_bm25(bm25)).with_reranker(reranker.clone());
+        let top = row_paths(&run(&server, ANSWER_QUERY, 10));
+        (top, reranker.batches())
+    };
+    let (off, _) = served(Bm25Extra::default());
+    assert!(!off.contains(&ANSWER.to_string()), "off");
+    for (mode, pairs) in [(ExtraMode::Substitute, 50), (ExtraMode::Additive, 51)] {
+        let (top, batches) = served(bm25_extra(10, mode, &[NoteType::Session]));
+        assert_eq!(top[0], ANSWER, "{mode:?}");
+        assert_eq!(batches, [1, pairs], "probe, then the batch: {mode:?}");
+    }
+    let (other_type, _) = served(bm25_extra(10, ExtraMode::Substitute, &[NoteType::Article]));
+    assert!(
+        !other_type.contains(&ANSWER.to_string()),
+        "a session note is no article"
+    );
+}
+
+/// With both sources on, each keeps its own mode: ten graph neighbors and one
+/// keyword match, of which only the additive ones raise the pair count.
+#[test]
+fn two_sources_with_different_modes_each_keep_their_own() {
+    for (graph_mode, bm25_mode, pairs) in [
+        (ExtraMode::Substitute, ExtraMode::Additive, 51),
+        (ExtraMode::Additive, ExtraMode::Substitute, 60),
+        (ExtraMode::Substitute, ExtraMode::Substitute, 50),
+        (ExtraMode::Additive, ExtraMode::Additive, 61),
+    ] {
+        let db = limit_index(true);
+        add_note(&db, ANSWER, "session", ANSWER_QUERY);
+        let mut retrieval = retrieval_with_extra(graph_extra(10, graph_mode));
+        retrieval.rerank.extra.bm25 = bm25_extra(10, bm25_mode, &[NoteType::Session]);
+        let cfg = retrieval.clone();
+        let reranker = Arc::new(CountingReranker::default());
+        let server = limit_server(db, retrieval).with_reranker(reranker.clone());
+        assert_eq!(row_paths(&run(&server, ANSWER_QUERY, 10))[0], ANSWER);
+        assert_eq!(
+            reranker.batches(),
+            [1, pairs],
+            "graph {graph_mode:?}, bm25 {bm25_mode:?}"
+        );
+
+        let handle = server.db_handle();
+        let guard = handle.lock().expect("lock");
+        let fused: Vec<String> = (0..50).map(matching_path).collect();
+        let extras = server
+            .extra_candidates(&guard, &cfg, ANSWER_QUERY, &fused, None, false, None, None)
+            .expect("extras");
+        let shape: Vec<(usize, ExtraMode)> = extras.iter().map(|e| (e.paths.len(), e.mode)).collect();
+        assert_eq!(shape, [(10, graph_mode), (1, bm25_mode)], "graph slots come first");
+    }
+}
+
+#[test]
+fn the_bm25_source_proposes_its_best_n_the_head_lacks() {
+    let db = SearchIndex::open_memory().expect("db");
+    for (i, note_type) in ["session", "session", "article", "session", "meeting"]
+        .iter()
+        .enumerate()
+    {
+        // Same length, falling term frequency, so bm25 ranks by the number.
+        let text = format!("{}{}", "zebra ".repeat(5 - i), "other ".repeat(i));
+        add_note(&db, &format!("notes/k{i}.md"), note_type, &text);
+    }
+    let server = limit_server(db, RetrievalConfig::default());
+    let handle = server.db_handle();
+    let guard = handle.lock().expect("lock");
+    let proposed = |query: &str, n: u32, types: &[NoteType], requested: Option<&str>| -> Vec<String> {
+        let mut cfg = RetrievalConfig::default();
+        cfg.rerank.extra.bm25 = bm25_extra(n, ExtraMode::Substitute, types);
+        server
+            .extra_candidates(
+                &guard,
+                &cfg,
+                query,
+                &paths(&["notes/k0.md"]),
+                None,
+                false,
+                requested,
+                None,
+            )
+            .expect("extras")
+            .into_iter()
+            .flat_map(|e| e.paths)
+            .collect()
+    };
+    let session = [NoteType::Session];
+    let two = [NoteType::Session, NoteType::Article];
+    // k0 is in the head, so the first slot goes to the next best.
+    assert_eq!(proposed("zebra", 1, &session, None), ["notes/k1.md"]);
+    assert_eq!(proposed("zebra", 9, &session, None), ["notes/k1.md", "notes/k3.md"]);
+    assert_eq!(
+        proposed("zebra", 9, &two, None),
+        ["notes/k1.md", "notes/k2.md", "notes/k3.md"],
+        "several types share one ranking"
+    );
+    assert_eq!(proposed("zebra", 9, &[], None).len(), 4, "no types is every type");
+
+    assert_eq!(proposed("zebra", 9, &two, Some("article")), ["notes/k2.md"]);
+    assert_eq!(proposed("zebra", 9, &[], Some("meeting")), ["notes/k4.md"]);
+    assert!(proposed("zebra", 9, &two, Some("meeting")).is_empty());
+    assert!(
+        proposed("  ", 9, &session, None).is_empty(),
+        "a blank query is no error"
+    );
+}
+
+/// Each note but `ok` fails one of the caller's filters or is a tombstone.
+#[test]
+fn the_callers_filters_and_the_tombstone_rule_apply_to_bm25_extras() {
+    let db = SearchIndex::open_memory().expect("db");
+    for (name, status, tags) in [
+        ("ok", "reviewed", &["rust", "llm"][..]),
+        ("status", "unread", &["rust", "llm"][..]),
+        ("tags", "reviewed", &["rust"][..]),
+        ("dead", "reviewed", &["rust", "llm"][..]),
+    ] {
+        let note = Note {
+            path: PathBuf::from(format!("notes/{name}.md")),
+            frontmatter: Frontmatter {
+                title: Some(name.to_string()),
+                note_type: Some("session".to_string()),
+                status: Some(status.to_string()),
+                tags: Some(paths(tags)),
+                ..Frontmatter::default()
+            },
+            body: "zebra".to_string(),
+            raw: "---\n---\nzebra".to_string(),
+        };
+        db.index_one(&note, 100).expect("index");
+    }
+    db.set_test_superseded_by("notes/dead.md", "ok").expect("tombstone");
+    let mut cfg = RetrievalConfig::default();
+    cfg.rerank.extra.bm25 = bm25_extra(10, ExtraMode::Substitute, &[NoteType::Session]);
+    let server = limit_server(db, cfg.clone());
+    let handle = server.db_handle();
+    let guard = handle.lock().expect("lock");
+    let proposed = |tags: Option<&[String]>, status: Option<&str>| {
+        let mut got = server
+            .extra_candidates(&guard, &cfg, "zebra", &[], tags, true, None, status)
+            .expect("extras")
+            .remove(0)
+            .paths;
+        got.sort();
+        got
+    };
+    let both = paths(&["rust", "llm"]);
+    assert_eq!(proposed(Some(&both), Some("reviewed")), ["notes/ok.md"]);
+    assert_eq!(
+        proposed(None, None),
+        ["notes/ok.md", "notes/status.md", "notes/tags.md"],
+        "without filters only the tombstone stays out"
     );
 }

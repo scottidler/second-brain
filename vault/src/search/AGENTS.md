@@ -9,7 +9,7 @@ SQLite-backed search for vault notes: BM25 via FTS5, brute-force cosine vector s
 ## Entry Points
 
 - `SearchIndex::open(db_path)` / `open_memory()`; `index_vault(vault_root)`.
-- `search(query, tags, tags_all, note_type, status, limit) -> Vec<NoteRow>` (BM25).
+- `search(query, tags, tags_all, note_type, status, limit) -> Vec<NoteRow>` (BM25), and `search_types`, the same over any of several note types in one ranking.
   `tags_all` picks the facet combinator: `false` = OR (any), `true` = AND (all).
   Every browse/stats query here takes the same pair (`Filter::and_tags`). All dynamic WHERE clauses are built by `search/filter.rs` `Filter` (bare `?` only, never numbered `?N`).
 - `search_vector(query_vec, limit, …, &KindOffsets) -> Vec<VectorHit>` (cosine; feature `vec`).

@@ -155,12 +155,12 @@ impl OracleMcpServer {
         query: &str,
         tags: Option<&[String]>,
         tags_all: bool,
-        note_type: Option<&str>,
+        note_types: &[&str],
         status: Option<&str>,
         k: u32,
     ) -> Result<Vec<String>, McpError> {
         let rows = db
-            .search(&fts_natural_query(query), tags, tags_all, note_type, status, Some(k))
+            .search_types(&fts_natural_query(query), tags, tags_all, note_types, status, Some(k))
             .map_err(Self::err)?;
         Ok(rows.iter().map(|n| n.path.clone()).collect())
     }
@@ -355,7 +355,7 @@ impl OracleMcpServer {
             }
             SearchMode::Hybrid => {
                 let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
-                let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type, status, depth)?;
+                let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type.as_slice(), status, depth)?;
                 let vec_paths = self.vector_paths(db, query, tags, tags_all, note_type, status, depth)?;
                 let fused = vault::search::reciprocal_rank_fusion(
                     &[&bm25_paths, &vec_paths],
@@ -409,7 +409,7 @@ impl OracleMcpServer {
         include_base_lists: bool,
     ) -> Result<Vec<NoteRow>, McpError> {
         let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
-        let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type, status, depth)?;
+        let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type.as_slice(), status, depth)?;
         let vec_paths = self.vector_paths(db, query, tags, tags_all, note_type, status, depth)?;
 
         // Seed list = the hybrid-fused order; seed rank feeds w_seed.
@@ -555,6 +555,7 @@ impl OracleMcpServer {
             graph = cfg.methods.graph.enabled,
             rerank = cfg.rerank.enabled,
             extra_graph = cfg.rerank.extra.graph.enabled,
+            extra_bm25 = cfg.rerank.extra.bm25.enabled,
             transform = cfg.query_transform.enabled,
             limit,
             "run_pipeline"
@@ -598,7 +599,7 @@ impl OracleMcpServer {
                         q,
                         tags,
                         tags_all,
-                        note_type,
+                        note_type.as_slice(),
                         status,
                         retrieval_depth(cfg.methods.bm25.top_k, limit),
                     )
@@ -721,7 +722,7 @@ impl OracleMcpServer {
         limit: u32,
     ) -> Result<Vec<String>, McpError> {
         let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
-        let bm25 = self.bm25_paths(db, query, tags, tags_all, note_type, status, depth)?;
+        let bm25 = self.bm25_paths(db, query, tags, tags_all, note_type.as_slice(), status, depth)?;
         let vec = self.vector_paths(db, query, tags, tags_all, note_type, status, depth)?;
         let seed = vault::search::reciprocal_rank_fusion(&[&bm25, &vec], cfg.fusion.k, depth as usize);
         let seed_paths: Vec<String> = seed.iter().map(|h| h.note_path.clone()).collect();
@@ -812,7 +813,7 @@ impl OracleMcpServer {
             }
         };
 
-        let extras = self.extra_candidates(db, cfg, &fused_paths, tags, tags_all, note_type, status)?;
+        let extras = self.extra_candidates(db, cfg, query, &fused_paths, tags, tags_all, note_type, status)?;
         let outcome = Self::rerank_within_budget(db, &cfg.rerank, query, fused_paths, &extras, reranker.as_ref())?;
         Ok(settle_rerank_outcome(
             outcome,
