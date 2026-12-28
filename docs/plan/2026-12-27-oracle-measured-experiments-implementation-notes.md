@@ -1086,3 +1086,359 @@ The release and the live checks are done by the operator after this commit. This
   }
 ]
 ```
+
+## Audit fixes
+
+Five defects the implementation audit found in the shipped code. No default changes. Every break below was applied, seen to fail the tests it names, and reverted.
+
+### 1. The outdated flags could contradict the stored judgments
+- **Finding:** a scan put its own reply in its label map even when `put_outdated_label` had kept another scan's earlier answer, and derived the flags from that map.
+- **Fix:** the last step of a scan reads the pairs and the stored labels again and swaps the flags, all in one `BEGIN IMMEDIATE`: `SearchIndex::publish_note_outdated`, `cortex/src/outdated.rs:flagged`. No reply reaches a flag except through the table. Reading the pairs again means a scan that finishes last does not undo a flag from a scan that started later.
+- **A clear during a scan:** it lands before or after the swap, never inside it. A scan that finishes after a clear publishes its flags. The clear does not cancel the scan.
+- **Cost:** the pair query runs under the write lock. The same join takes about 0.5 s on the live index (60 pairs, read-only `sqlite3`), once per scan. Another writer waits, inside the 5 s busy timeout.
+
+```bite
+[
+  {
+    "break": "flags also count a stored current as outdated",
+    "file": "cortex/src/outdated.rs",
+    "old": "== Some(OutdatedLabel::Outdated);",
+    "new": ".is_some();",
+    "run": "cargo test -p cortex --lib outdated",
+    "tests": [
+      "a_label_another_scan_stored_first_decides_the_flag"
+    ]
+  },
+  {
+    "break": "a scan publishes from the pairs it read at its start",
+    "file": "cortex/src/outdated.rs",
+    "old": "    let written = index.publish_note_outdated(|index| {\n        report.outdated = flagged(index, cfg, version)?;",
+    "new": "    let written = index.publish_note_outdated(|index| {\n        report.outdated = flagged(index, cfg, version)?;\n        report.outdated.retain(|r| pairs.iter().any(|p| p.newer.path == r.outdated_by));",
+    "run": "cargo test -p cortex --lib outdated",
+    "tests": [
+      "a_scan_that_finishes_last_keeps_what_a_later_scan_judged"
+    ]
+  },
+  {
+    "break": "a scan leaves the swap out",
+    "file": "cortex/src/outdated.rs",
+    "old": "        Ok(report.outdated.clone())",
+    "new": "        Ok(Vec::new())",
+    "run": "cargo test -p cortex --lib outdated",
+    "tests": [
+      "a_clear_during_a_scan_lands_before_the_swap"
+    ]
+  },
+  {
+    "break": "the swap takes the write lock only at its first write",
+    "file": "vault/src/search/outdated.rs",
+    "old": "TransactionBehavior::Immediate",
+    "new": "TransactionBehavior::Deferred",
+    "run": "cargo test -p vault --features vec --lib search::outdated",
+    "tests": [
+      "no_other_connection_writes_between_the_derivation_and_the_swap"
+    ]
+  },
+  {
+    "break": "the old flags go before the derivation, outside the transaction",
+    "file": "vault/src/search/outdated.rs",
+    "old": "        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;\n        let rows = derive(self)?;",
+    "new": "        self.conn.execute(\"DELETE FROM note_outdated\", [])?;\n        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;\n        let rows = derive(self)?;",
+    "run": "cargo test -p vault --features vec --lib search::outdated",
+    "tests": [
+      "a_derivation_that_fails_leaves_the_flags_alone"
+    ]
+  }
+]
+```
+
+### 2. A zero interval panicked the cortex daemon
+- **Finding:** `tokio::time::interval` asserts a period above 0, and the daemon builds every interval whether or not its feature is on.
+- **Fix:** config load refuses 0 for all nine keys and names the key: `Config::daemon_intervals`, `check_daemon_intervals`. The explicit `--config` file, `~/.config/sb/cortex.yml` and the service config all go through it. `embed.cadence-secs` and `daemon.poll-interval` are two of the nine, though neither is named `interval-secs`.
+- A second test counts the intervals `daemon.rs` builds, so a tenth one without a key fails.
+
+```bite
+[
+  {
+    "break": "daemon.poll-interval is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"daemon.poll-interval\", self.daemon.poll_interval)",
+    "new": "(\"daemon.poll-interval\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "daemon.cold-interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"daemon.cold-interval-secs\", self.daemon.cold_interval_secs)",
+    "new": "(\"daemon.cold-interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "embed.cadence-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"embed.cadence-secs\", self.embed.cadence_secs)",
+    "new": "(\"embed.cadence-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "graph.graph-interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"graph.graph-interval-secs\", self.graph.graph_interval_secs)",
+    "new": "(\"graph.graph-interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "graph.fact-interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"graph.fact-interval-secs\", self.graph.fact_interval_secs)",
+    "new": "(\"graph.fact-interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "actions.association.interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "                self.actions.association.interval_secs,",
+    "new": "                1,",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "topics.interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"topics.interval-secs\", self.topics.interval_secs)",
+    "new": "(\"topics.interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "outdated.interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"outdated.interval-secs\", self.outdated.interval_secs)",
+    "new": "(\"outdated.interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "entities.discover-interval-secs is not read",
+    "file": "cortex/src/config.rs",
+    "old": "(\"entities.discover-interval-secs\", self.entities.discover_interval_secs)",
+    "new": "(\"entities.discover-interval-secs\", 1)",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  },
+  {
+    "break": "the daemon builds an interval with no listed key",
+    "file": "cortex/src/daemon.rs",
+    "old": "    let mut outdated_interval =",
+    "new": "    let _unlisted = tokio::time::interval(Duration::from_secs(7));\n    let mut outdated_interval =",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "every_interval_the_daemon_builds_is_checked"
+    ]
+  },
+  {
+    "break": "the load path skips the check",
+    "file": "cortex/src/config.rs",
+    "old": "        config.check_daemon_intervals()?;\n",
+    "new": "        let _ = config.check_daemon_intervals();\n",
+    "run": "cargo test -p cortex --lib config::tests",
+    "tests": [
+      "a_zero_daemon_interval_is_refused_at_load_by_its_key"
+    ]
+  }
+]
+```
+
+### 3. Extra rerank candidates vanished on sparse searches
+- **Finding:** `rerank_within_budget` returned on a fused list of at most one note, before the extras joined it.
+- **Fix:** the decision comes after `RerankInput::plan`. It fails open when the fused list has at most one note and no extra joined it. With no extras that is the old condition exactly, outcome tag included. One extra on an empty fused list is scored and served.
+- **Callers:** none of them returns early on zero fused hits. The graph source proposes nothing there, because it is seeded from the fused head.
+
+```bite
+[
+  {
+    "break": "a short fused list returns before the extras join it",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "        if input_k == 0 {\n",
+    "new": "        if fused_paths.len() <= 1 || input_k == 0 {\n",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_fused_list_of_zero_or_one_note_is_still_reranked_with_its_extras",
+      "a_sparse_search_that_fails_open_returns_no_extras",
+      "a_filtered_search_serves_its_extras_when_the_vector_head_is_sparse"
+    ]
+  },
+  {
+    "break": "the test counts scored notes, so a lone extra and a one-slot head fail open",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "        if fused_paths.len() <= 1 && input.scored == fused_paths {",
+    "new": "        if input.scored.len() <= 1 {",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_fused_list_of_zero_or_one_note_is_still_reranked_with_its_extras",
+      "a_short_list_that_gains_no_extra_fails_open_as_before"
+    ]
+  },
+  {
+    "break": "a short list with no extra is scored",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "        if fused_paths.len() <= 1 && input.scored == fused_paths {",
+    "new": "        if fused_paths.is_empty() && input.scored == fused_paths {",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_short_list_that_gains_no_extra_fails_open_as_before",
+      "rerank_single_candidate_fails_open"
+    ]
+  },
+  {
+    "break": "an over-budget query returns the combined list",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "            return Ok(RerankOutcome::OverBudget(fused_paths));",
+    "new": "            return Ok(RerankOutcome::OverBudget(input.scored));",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_sparse_search_that_fails_open_returns_no_extras"
+    ]
+  }
+]
+```
+
+### 4. Two races between scoring and lookup
+- **Findings:** a note merged away after its list was read was still served. A transcript chunk re-embedded at the same index was scored on its new text.
+- **Fix, tombstones:** a search drops the notes merged since, then resolves the rest, in one read snapshot opened after inference: `resolve_live_paths` for the explicit modes, and the stages after rerank in `run_pipeline_traced`. The check comes before `limit`, so the configured pipeline's page stays full. It also comes before the outdated filter, so a merged replacement does not cost the older note.
+- **Fix, chunks:** `VectorHit` carries the winning row's `vector_hash`, and `embedding_row_text` requires it. A row that was replaced is a WARN, and the note is scored on its summary, as Phase 8 promised.
+- **Why not one transaction per retrieval:** it would stay open across query embedding and the rerank, up to the rerank budget and a model load on the first query.
+- `note_read` and `topic_map` still serve a tombstone. `resolve_note_paths` is unchanged for `topic_map`.
+- **Cost:** `search_vector` p50 at 21,000 rows went from 18.9 and 19.2 ms to 20.6 and 21.2 ms (two release runs each).
+
+```bite
+[
+  {
+    "break": "a mode resolves its list without the second tombstone check",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "            let live = Self::drop_tombstones(db, paths)?;",
+    "new": "            let live = paths;",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_note_merged_while_a_mode_searches_is_not_served"
+    ]
+  },
+  {
+    "break": "the configured pipeline skips the tombstone check after rerank",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "                let live = Self::drop_tombstones(db, candidates)?;",
+    "new": "                let live = candidates;",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_note_merged_during_the_rerank_leaves_the_page_whole"
+    ]
+  },
+  {
+    "break": "the chunk text is read by index alone",
+    "file": "vault/src/search/vector.rs",
+    "old": "                   AND vector_hash = ?5\",",
+    "new": "                   AND ?5 = ?5\",",
+    "run": "cargo test -p vault -p oracle --features vault/vec --lib --no-fail-fast -- row_text matched",
+    "tests": [
+      "a_chunk_replaced_at_the_same_index_falls_back_to_the_summary",
+      "row_text_is_the_named_row_of_the_active_model"
+    ]
+  },
+  {
+    "break": "a hit keeps the hash of the note's first row, not of the winner",
+    "file": "vault/src/search/vector.rs",
+    "old": "                    let hash = hash(lead.key())?;",
+    "new": "                    let hash = lead.get().1.clone();",
+    "run": "cargo test -p vault --features vec --lib search_vector",
+    "tests": [
+      "search_vector_names_the_row_that_won"
+    ]
+  },
+  {
+    "break": "the snapshot opens no transaction",
+    "file": "vault/src/search.rs",
+    "old": "        let tx = self.conn.unchecked_transaction()?;\n        let out = f();\n        tx.finish()?;",
+    "new": "        let out = f();",
+    "run": "cargo test -p vault --features vec --lib tombstone",
+    "tests": [
+      "a_read_snapshot_sees_no_commit_of_another_connection"
+    ]
+  },
+  {
+    "break": "tombstones_among names every listed note",
+    "file": "vault/src/search/query.rs",
+    "old": " AND path IN ({TOMBSTONE_PATHS})\"\n            ))?\n            .query_map(rusqlite::params_from_iter(paths)",
+    "new": " AND path NOT IN (SELECT '{TOMBSTONE_PATHS:.0}')\"\n            ))?\n            .query_map(rusqlite::params_from_iter(paths)",
+    "run": "cargo test -p vault --features vec --lib tombstone",
+    "tests": [
+      "tombstones_among_names_the_merged_notes_of_a_list"
+    ]
+  }
+]
+```
+
+### 5. `sb doctor` called the serve log a stray backup
+- **Finding:** `serve-log.db`, `-wal` and `-shm` were not on the list of files oracle owns.
+- **Fix:** the list is built from the `vault::paths` helpers: `oracle_dir_allowed_files` in `sb/src/cli/checks.rs`, which replaces the constant. A dated copy of the eval cache still warns.
+
+```bite
+[
+  {
+    "break": "the serve log is not on the list",
+    "file": "sb/src/cli/checks.rs",
+    "old": "[vault::paths::oracle_db_path(), vault::paths::oracle_serve_log_path()]",
+    "new": "[vault::paths::oracle_db_path()]",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "oracles_own_files_are_no_strays_and_anything_else_is"
+    ]
+  },
+  {
+    "break": "the sidecars are not on the list",
+    "file": "sb/src/cli/checks.rs",
+    "old": "allowed.extend([format!(\"{db}-wal\"), format!(\"{db}-shm\"), db]);",
+    "new": "allowed.extend([db]);",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "oracles_own_files_are_no_strays_and_anything_else_is"
+    ]
+  },
+  {
+    "break": "nothing is a stray",
+    "file": "sb/src/cli/checks.rs",
+    "old": "            (!allowed.contains(&name)).then(",
+    "new": "            (false && !allowed.contains(&name)).then(",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "oracles_own_files_are_no_strays_and_anything_else_is"
+    ]
+  }
+]
+```
+
+### Disclosures
+- **Strict `parse_score` also reaches the answerability eval.** Phase 8 made it accept only a line that is one integer from 0 to 3. `sb oracle eval` grades answerability with the same parser, so a malformed reply there is now `judge-error`. Before, it became whatever integer came first.
+- **Phase 9 did not use the decision row the plan names.** The plan makes the session-stratum confirm row decisive for Phases 7 and 9. Phase 9 was decided on flag correctness, with the all-query row as its guard, and its notes say strata decide nothing. Both the session-stratum row and the all-query row have zero variance on confirm, so the verdict stands.
