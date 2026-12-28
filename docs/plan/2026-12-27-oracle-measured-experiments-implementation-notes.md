@@ -764,3 +764,152 @@ configured             confirm   0.8013  0.8430  +0.0417  [+0.0147, +0.0713]   8
   {"break": "the first of two grades wins", "file": "oracle/src/eval/judge.rs", "old": "if let [grade] = grades[..] {", "new": "if let [grade, ..] = grades[..] {", "run": "cargo test -p oracle --lib eval::judge", "tests": ["eval::judge::tests::a_grade_on_its_own_line_counts_unless_another_line_disagrees"]}
 ]
 ```
+
+## Phase 9: Staleness
+
+### Controls and rule, written before any judge call
+- **Dev pairs**: 30 pairs from the 0.80 to 0.83 band, forward and reversed. They test the pattern and the reply parser. The gate never reads them, and the pattern is frozen before the first control is judged.
+- **Reversed-order controls**: every candidate pair at edge weight 0.83 or higher, 150 pairs, judged in true order and with the two notes swapped. The shipped `min-weight` of 0.85 gives only 60 pairs, under the doc's floor of 100. 0.83 is the highest two-decimal weight that clears it. An error is a pair flagged in both orders. The rate is errors over pairs.
+- **Unrelated controls**: 150 session pairs of one repo, dated apart, with no semantic edge of any weight between them. One per candidate, from the candidate's own repo, picked with a fixed seed; any same-repo pair fills in when a repo runs out. An error is a flag. The rate is errors over pairs.
+- "Flagged" is the shipped rule: both judges say `outdated`.
+- **Gate**: both rates at or below 5%, each over at least 100 pairs. The reversed rate on the 60 pairs at 0.85 must also be at or below 5%.
+- **A missing verdict**: a judge gets at most 3 tries per pair and order, and the first reply the product parser accepts is its verdict. A control with any verdict still missing counts as an error.
+- **Paired arm**: it runs whatever the gate says, because the doc asks for the guard's CI. Arm A is today's defaults. Arm B is the same index with the flags of a normal scan at 0.85, and `retrieval.outdated.enabled: true`.
+- **Guard**: all-query confirm row of `configured`, nDCG@10, 95% CI lower bound above -0.02.
+- **Verdict**: `ship` only if the gate passes, the guard passes, and arm B's p95 is within 1500 ms. Anything else is `hold`. Stratum rows are reported and decide nothing.
+- **Reported, not gated**: each judge's own rates, Cohen's kappa and positive agreement between the judges, and the currency measure on both arms.
+
+### Design decisions
+- `cortex/src/outdated.rs` is the scan, and `vault/src/search/outdated.rs` the storage, as with the topic map. Every label goes in `outdated_judgments`. `note_outdated` is replaced whole per scan.
+- The pattern version is a hash of the installed pattern's text, so an edited pattern re-judges without anyone bumping a number: `cortex/src/outdated.rs:pattern_version`.
+- `parse_label` follows Phase 8's `parse_score`: a line that is one label and nothing else. A label inside prose is an error, and so are two lines that disagree.
+- One call per pair and model per scan. A failed call stores nothing, flags nothing, and the next scan asks again. `sb cortex outdated` then exits 1.
+- An empty, blank or doubled `judge-models` list is refused. "Every model says so" is true of no models at all.
+- Judges see title, summary and claims. They never see a path or a date.
+- The scan takes no embed lock. It writes only its own tables, and holding the lock across judge calls would stall the embed tick for minutes.
+- In oracle the filter runs after `exclude`: `oracle/src/server/pipeline.rs:drop_replaced`. A replacement that `exclude` drops then never costs the result the older note too.
+- The controls ran through the product scan with no control code. Scratch index copies had their session dates mirrored (swapped order), or their semantic edges replaced by the unrelated pairs.
+
+### Deviations
+- **The gate's candidates are the pairs at 0.83, not at the shipped 0.85.** 0.85 gives 60 pairs, under the doc's floor of 100. The doc counts 238 edges at 0.85; an edge is stored in both directions, and 65 of the 125 pairs behind them share a date, so they are never candidates.
+- `outdated` in `cortex.yml` has three more keys: `workers`, `timeout-secs` and `interval-secs`. The daemon needs a cadence, and the stop budget covers every per-call timeout.
+- "Head" is the whole candidate list, not only the rerank input. With the default `input-k` of 50 and a limit up to 50 they are the same notes.
+- The config templates are not updated, as in Phases 6 to 8. Phase 11 owns them.
+
+### Tradeoffs
+- The tick has no cap on judge calls. The default threshold gives 60 pairs today, so a first scan is 120 calls, and running `sb cortex outdated` before enabling the tick takes that off the daemon.
+- A replacement anywhere in the candidate list drops the flagged note, even when the replacement itself lands below the caller's limit. The doc's rule says so. The caller then sees neither note.
+
+### Open questions
+- **Is this worth turning on at all?** On today's index the scan flags 2 notes of 736 sessions, one of them also flagged in swapped order, and the flags change 1 tune query and no confirm query. The candidate rule is the limit: 60 pairs. More edges would need a lower `min-weight`, and sessions of one day can never pair.
+- The unanimous rule is mostly `gemini-2.5-pro`. `claude-sonnet-5` alone flags 20 of 150 pairs, but calls 8 of them outdated in both orders.
+- The live `cortex.yml` sets `fabric.binary` to a mise shim path that does not exist on ripr. Every cortex fabric call fails there, this scan included. Nothing here changed it.
+
+### Verdict
+
+**`insufficient`**. The default stays off.
+
+| part | measured | needed | result |
+|---|---|---|---|
+| reversed-order error rate, 150 pairs | 4.7% | 5% or less | passes |
+| same, the 60 pairs at 0.85 | 3.3% | 5% or less | passes |
+| unrelated false-flag rate, 150 pairs | 3.3% | 5% or less | passes |
+| guard: all-query confirm CI, n 133 | [+0.0000, +0.0000] | lower bound above -0.02 | **zero variance** |
+| arm B p95, confirm | 795.1 ms | 1500 ms or less | passes |
+
+- The control gate passes. The guard is empty: no confirm query's ranking score moved, so all 133 deltas are 0.
+- **My rule above did not cover this case, and read to the letter it gives `ship`**, because 0 is above -0.02. The doc's standing rule does cover it: zero variance reads `insufficient`, and `insufficient` blocks shipping. The doc's rule wins. It is also the stricter one.
+- On tune, where one query moved, the delta is -0.0014, 95% CI [-0.0042, +0.0000], n 159.
+- The confirm split decides five verdicts in this doc, so the chance of one false `ship` is higher than for one test.
+
+### Evidence
+
+**Pattern check, not part of the gate**
+- 30 dev pairs in both orders, 120 calls, every reply one bare label. The two judges agreed on `outdated` for none of them.
+- A judge that always says `current` would pass the gate, so the pattern was also run on four invented reversals and one invented extension, 20 calls. Both judges flagged all four reversals in true order and never the extension. In swapped order both flagged two of the four.
+- The pattern was frozen after that, at version `06e2767b048c`, and no control had been judged yet.
+
+**Controls**, both judges, up to 3 tries:
+
+| control | pairs | errors | missing | rate, missing as errors | rate over answered pairs |
+|---|---|---|---|---|---|
+| **reversed order, 0.83** (gate) | 150 | 1 | 6 | **4.7%** | 0.7% |
+| **unrelated** (gate) | 150 | 0 | 5 | **3.3%** | 0.0% |
+| reversed order, 0.85 | 60 | 1 | 1 | 3.3% | 1.7% |
+
+- Both gate rates are at or below 5% with every missing verdict counted against the gate.
+- **The gate says little about precision, because flags are rare.** In true order both judges flagged 3 of the 150 pairs, and one of the 3 is also flagged in swapped order. At 0.85 it is 1 of 2.
+- Swapped order: both judges flagged 1 pair at 0.83, the same one.
+- Three of the 150 unrelated pairs come from another repo than their candidate, whose own repo had no unused pair left.
+
+| judge | flagged, true order | flagged, swapped | both orders | flagged, unrelated |
+|---|---|---|---|---|
+| `gemini-2.5-pro` | 3 | 3 | 1 | 0 |
+| `claude-sonnet-5` | 20 | 15 | 8 | 1 |
+
+- Agreement in true order, 144 pairs with both labels: Cohen's kappa 0.233, positive agreement 0.261. At 0.85, 59 pairs: 0.187 and 0.235. `gemini-2.5-pro` decides nearly every flag: each of its 3 is also one of the 20.
+- **The missing verdicts are all `gemini-2.5-pro`.** All 93 failed calls have one cause. Fabric lists Gemini's models on every call, Google limits that listing to 200 requests a minute, and past the limit fabric sends the call to Anthropic, which answers 404. It fails loudly and is never a wrong label. The scans ran 12 calls at once. The default is 4.
+
+**Paired arm**
+- 20:45:27 to 21:06:48 PST, a release build of this phase's code, copies of the Phase 5 snapshot (sha256 `262f0531...171d0d`), 342 queries, `latency-budget-ms: 60000` in both arms, `--latency-budget-ms 1500`. Judge pin read right before: `Model: claude-sonnet-5`. Exit 0, 0 unjudged, 0 WARN or ERROR lines. `judgments: 7647 total, 0 from truncated bodies`. `configured rerank: arm A ran 342/342, arm B ran 342/342`.
+- Arm B's flags: a scan at 0.85 over the labels the controls had bought. 60 pairs, 2 notes flagged, 1 pair unflagged for a missing label.
+- One-minute load average (64 cores), min / median / max: 3.5 / 6.9 / 12.0. A small low-priority compile ran for some seconds of it.
+- The other six targets have a delta of exactly 0 on both splits. They do not read this config.
+
+```
+target                 split     nDCG A  nDCG B    delta              95% CI    n          MDD     p95 A     p95 B   verdict
+configured             tune      0.8488  0.8474  -0.0014  [-0.0042, +0.0000]  159       0.0039     789.0     781.8   hold
+configured             confirm   0.8433  0.8433  +0.0000  [+0.0000, +0.0000]  133 insufficient     787.7     795.1   insufficient
+configured             tune      0.8935  0.8935  +0.0000  [+0.0000, +0.0000]   49 insufficient     767.0     780.2   insufficient   stratum article
+configured             confirm   0.8806  0.8806  +0.0000  [+0.0000, +0.0000]   55 insufficient     768.9     768.2   insufficient   stratum article
+configured             tune      0.9046  0.8990  -0.0055  [-0.0166, +0.0000]   40       0.0155     789.0     822.4   hold   stratum session
+configured             confirm   0.8587  0.8587  +0.0000  [+0.0000, +0.0000]   41 insufficient     794.8     768.2   insufficient   stratum session
+configured             tune      0.8990  0.8966  -0.0024  [-0.0071, +0.0000]   94       0.0066     762.4     785.5   hold   stratum youtube
+configured             confirm   0.8657  0.8657  +0.0000  [+0.0000, +0.0000]   87 insufficient     768.9     744.4   insufficient   stratum youtube
+```
+
+**Currency measure**, the top 10 of `sb oracle call knowledge_search` for all 342 queries on each arm: queries whose top 10 holds a flagged note together with its replacement.
+- Arm A: 1 of 342 (0.3%). Arm B: 0 of 342.
+- That one query is in the tune split. The flagged note was at rank 1 and its replacement at rank 8, which moves to 7.
+- One more query, also tune, returns a flagged note whose replacement is not a candidate. The note stays at rank 6 and carries `outdated-by`.
+- No confirm query returns a flagged note in its top 10 on either arm.
+
+**Judge calls**: 1,123 in all, counted before spending at no more than 2,840 for the pattern and the controls. 140 for the pattern check, 982 for the controls (900 first tries, 82 retries, 93 failed), 1 for the paired arm. The cache is `phase9/eval-cache-final.db` in the session scratchpad.
+
+**Live state**: no live index, config, vault file or daemon was changed. Every scan ran on scratch copies, with the live directories bound read-only. The query set's sha256 is the same before and after.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "an edge counts in one direction only", "file": "vault/src/search/outdated.rs", "old": "SELECT dst, src FROM edges WHERE", "new": "SELECT dst, src FROM edges WHERE 0 AND", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::a_pair_is_one_near_edge_in_either_direction_and_the_later_date_is_newer"]},
+  {"break": "equal dates pair up", "file": "vault/src/search/outdated.rs", "old": "o.date < n.date", "new": "o.date <= n.date", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::an_empty_or_equal_date_is_never_a_pair"]},
+  {"break": "undated notes pair up", "file": "vault/src/search/outdated.rs", "old": " AND coalesce(date, '') != ''", "new": "", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::an_empty_or_equal_date_is_never_a_pair"]},
+  {"break": "tombstones pair up", "file": "vault/src/search/outdated.rs", "old": "AND path NOT IN ({TOMBSTONE_PATHS})", "new": "AND path NOT IN ({TOMBSTONE_PATHS} AND 0)", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::only_live_sessions_of_one_repo_with_text_and_a_semantic_edge_pair_up"]},
+  {"break": "a later label replaces the first", "file": "vault/src/search/outdated.rs", "old": "INSERT OR IGNORE INTO outdated_judgments", "new": "INSERT OR REPLACE INTO outdated_judgments", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::a_label_is_keyed_on_pair_model_and_pattern_and_the_first_one_stays"]},
+  {"break": "a near miss parses as a label", "file": "vault/src/search/outdated.rs", "old": ".find(|label| label.as_str() == s)", "new": ".find(|label| s.to_lowercase().starts_with(label.as_str()))", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::an_unknown_label_is_an_error"]},
+  {"break": "old flags survive a replace", "file": "vault/src/search/outdated.rs", "old": "tx.execute(\"DELETE FROM note_outdated\", [])?;", "new": "tx.execute(\"DELETE FROM note_outdated WHERE path = ''\", [])?;", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::replacing_swaps_every_row_and_skips_a_note_that_left_the_index"]},
+  {"break": "clear drops the judgments", "file": "vault/src/search/outdated.rs", "old": "self.conn.execute(\"DELETE FROM note_outdated\", [])", "new": "self.conn.execute(\"DELETE FROM outdated_judgments\", [])", "run": "cargo test -p vault --features vec --lib search::outdated", "tests": ["search::outdated::tests::clearing_drops_the_flags_and_keeps_the_judgments"]},
+  {"break": "current labels are not stored", "file": "cortex/src/outdated.rs", "old": "                index.put_outdated_label(", "new": "                if label == OutdatedLabel::Current {\n                    return Ok(());\n                }\n                index.put_outdated_label(", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_second_scan_makes_no_judge_call_and_writes_the_same_rows"]},
+  {"break": "one model is enough to flag", "file": "cortex/src/outdated.rs", "old": ".all(|model|", "new": ".any(|model|", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_note_is_flagged_only_when_every_model_says_outdated"]},
+  {"break": "a failed reply counts as outdated", "file": "cortex/src/outdated.rs", "old": "report.judge_failures += 1;", "new": "report.judge_failures += 1;\n                labels.insert((hash, model), OutdatedLabel::Outdated);", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_failed_reply_flags_nothing_and_is_asked_again"]},
+  {"break": "the earliest replacement is named", "file": "vault/src/search/outdated.rs", "old": "ORDER BY o.path, n.date, n.path", "new": "ORDER BY o.path, n.date DESC, n.path", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::the_latest_replacement_is_named_and_a_chain_is_kept"]},
+  {"break": "equal dates are judged", "file": "vault/src/search/outdated.rs", "old": "o.date < n.date", "new": "o.date <= n.date", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::an_empty_or_equal_date_is_never_judged"]},
+  {"break": "the pair hash ignores order", "file": "cortex/src/outdated.rs", "old": "sha256_hex(format!(\"{older}\\n{newer}\").as_bytes())", "new": "sha256_hex(format!(\"{}\\n{}\", (&older).min(&newer), (&older).max(&newer)).as_bytes())", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_judgment_belongs_to_the_ordered_texts_and_the_pattern"]},
+  {"break": "the judge reads the path", "file": "cortex/src/outdated.rs", "old": "note.title.trim()", "new": "note.path.trim()", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_note_reads_as_title_summary_and_claims_with_no_path_or_date"]},
+  {"break": "a label inside prose counts", "file": "cortex/src/outdated.rs", "old": "reply.lines().filter_map(", "new": "reply.split_whitespace().filter_map(", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_label_on_its_own_line_counts_and_anything_else_is_an_error"]},
+  {"break": "no models flags everything", "file": "cortex/src/outdated.rs", "old": "if models.is_empty() {", "new": "if models.len() > 99 {", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_model_list_that_would_flag_on_nothing_is_refused"]},
+  {"break": "a stopped scan rewrites the flags", "file": "cortex/src/outdated.rs", "old": "if stop.is_stopped() {", "new": "if stop.is_stopped() && report.pairs == 0 {", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::a_stopped_scan_keeps_its_labels_and_the_old_flags"]},
+  {"break": "clear leaves the flags", "file": "cortex/src/outdated.rs", "old": "index.clear_note_outdated()?;", "new": "usize::from(index.outdated_among(&[])?.is_empty());", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::clear_drops_the_flags_of_the_configured_index"]},
+  {"break": "the tick ignores the switch", "file": "cortex/src/outdated.rs", "old": "if !config.outdated.enabled {", "new": "if !config.outdated.enabled && config.outdated.workers == 0 {", "run": "cargo test -p cortex --lib outdated", "tests": ["outdated::tests::the_daemon_tick_does_nothing_while_the_scan_is_off"]},
+  {"break": "the scan is on by default", "file": "cortex/src/config.rs", "old": "            enabled: false,\n            min_weight: 0.85,", "new": "            enabled: true,\n            min_weight: 0.85,", "run": "cargo test -p cortex --lib outdated", "tests": ["config::tests::the_outdated_scan_is_off_by_default_with_two_judges"]},
+  {"break": "the stop budget ignores the judge timeout", "file": "cortex/src/config.rs", "old": "self.outdated.timeout_secs", "new": "self.outdated.timeout_secs.min(1)", "run": "cargo test -p cortex --lib stop_budget", "tests": ["config::tests::stop_budget_covers_each_timeout"]},
+  {"break": "a flagged note always leaves", "file": "oracle/src/server/pipeline.rs", "old": "paths.retain(|path| outdated_by.get(path).is_none_or(|by| !candidates.contains(by)));", "new": "paths.retain(|path| !outdated_by.contains_key(path));", "run": "cargo test -p oracle --lib outdated", "tests": ["server::pipeline::tests::outdated::a_flagged_note_leaves_only_when_its_replacement_is_a_candidate", "server::pipeline::tests::outdated::an_excluded_replacement_does_not_cost_the_older_note"]},
+  {"break": "only the top of the list counts as candidates", "file": "oracle/src/server/pipeline.rs", "old": "let candidates: HashSet<String> = paths.iter().cloned().collect();", "new": "let candidates: HashSet<String> = paths.iter().take(1).cloned().collect();", "run": "cargo test -p oracle --lib outdated", "tests": ["server::pipeline::tests::outdated::a_replacement_below_the_limit_still_counts_as_a_candidate"]},
+  {"break": "a flagged replacement keeps the older note", "file": "oracle/src/server/pipeline.rs", "old": "is_none_or(|by| !candidates.contains(by))", "new": "is_none_or(|by| !candidates.contains(by) || outdated_by.contains_key(by))", "run": "cargo test -p oracle --lib outdated", "tests": ["server::pipeline::tests::outdated::in_a_chain_only_the_last_note_present_stays"]},
+  {"break": "the filter ignores its switch", "file": "oracle/src/server/pipeline.rs", "old": "if cfg.outdated.enabled {", "new": "if cfg.outdated.enabled || limit > 0 {", "run": "cargo test -p oracle --lib outdated", "tests": ["server::pipeline::tests::outdated::off_by_default_and_then_flags_change_nothing"]},
+  {"break": "the result does not name the replacement", "file": "oracle/src/server.rs", "old": "result[\"outdated-by\"]", "new": "result[\"outdated\"]", "run": "cargo test -p oracle --lib outdated", "tests": ["server::pipeline::tests::outdated::a_result_whose_replacement_is_absent_names_it"]},
+  {"break": "an unknown key is accepted", "file": "oracle/src/config.rs", "old": "#[serde(rename_all = \"kebab-case\", default, deny_unknown_fields)]\npub struct OutdatedFilter {", "new": "#[serde(rename_all = \"kebab-case\", default)]\npub struct OutdatedFilter {", "run": "cargo test -p oracle --lib outdated", "tests": ["config::tests::the_outdated_filter_parses_and_refuses_an_unknown_key"]},
+  {"break": "--clear is dropped at the CLI", "file": "sb/src/cli/cortex.rs", "old": "Self { clear: a.clear }", "new": "Self {\n            clear: a.clear && a.format.is_some(),\n        }", "run": "cargo test -p sb --lib cli::cortex", "tests": ["cli::cortex::tests::outdated_scans_by_default_and_clears_on_request"]}
+]
+```

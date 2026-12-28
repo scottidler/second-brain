@@ -343,11 +343,11 @@ fn stop_budget_boundary_is_largest_timeout_plus_30() {
     assert_eq!(cfg.stop_budget_shortfall(), None, "150 == 120 + 30");
 }
 
-/// Each of the six keys, raised alone above the others, is the one named.
+/// Each of the keys, raised alone above the others, is the one named.
 #[test]
-fn stop_budget_covers_each_of_the_six_timeouts() {
+fn stop_budget_covers_each_timeout() {
     type Raise = fn(&mut Config);
-    let cases: [(&str, Raise); 6] = [
+    let cases: [(&str, Raise); 7] = [
         ("fabric.timeout-secs", |c| c.fabric.timeout_secs = 500),
         ("entities.fabric-timeout-secs", |c| c.entities.fabric_timeout_secs = 500),
         ("graph.fact-timeout-secs", |c| c.graph.fact_timeout_secs = 500),
@@ -358,6 +358,7 @@ fn stop_budget_covers_each_of_the_six_timeouts() {
             c.actions.intel.llm_timeout_secs = 500
         }),
         ("tags.classifier.timeout-secs", |c| c.tags.classifier.timeout_secs = 500),
+        ("outdated.timeout-secs", |c| c.outdated.timeout_secs = 500),
     ];
     for (key, raise) in cases {
         let mut cfg = Config::default();
@@ -439,4 +440,17 @@ fn topics_config_rejects_an_unknown_field_and_an_unknown_note_type() {
     assert!(typo.to_string().contains("kk"), "{typo}");
     let bad_type = serde_yaml::from_str::<Config>("topics:\n  exclude-types: [entities]\n").expect_err("unknown type");
     assert!(bad_type.to_string().contains("entities"), "{bad_type}");
+}
+
+#[test]
+fn the_outdated_scan_is_off_by_default_with_two_judges() {
+    let cfg: Config = serde_yaml::from_str("log-level: info\n").expect("deserialize");
+    assert!(!cfg.outdated.enabled);
+    assert_eq!(cfg.outdated.min_weight, 0.85);
+    assert_eq!(cfg.outdated.judge_models, ["gemini-2.5-pro", "claude-sonnet-5"]);
+    let cfg: Config = serde_yaml::from_str("outdated:\n  enabled: true\n  judge-models: [one]\n").expect("deserialize");
+    assert!(cfg.outdated.enabled);
+    assert_eq!(cfg.outdated.judge_models, ["one"]);
+    assert_eq!(cfg.outdated.min_weight, 0.85, "an unset key keeps its default");
+    assert!(serde_yaml::from_str::<Config>("outdated:\n  judges: [one]\n").is_err());
 }

@@ -99,6 +99,7 @@ impl super::SearchIndex {
         )?;
 
         self.ensure_graph_schema()?;
+        self.ensure_outdated_schema()?;
 
         // Migrate older DBs: add columns the CREATE TABLE above lists but
         // existing schemas may be missing.

@@ -270,6 +270,13 @@ pub struct TopicsOpts {
     pub seed: Option<u64>,
 }
 
+/// `sb cortex outdated`: one scan by default, or clear.
+#[derive(Debug, Clone, Default)]
+pub struct OutdatedOpts {
+    /// Drop every `note_outdated` row and keep the judgments.
+    pub clear: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SummarizeOpts {
     /// Backfill legacy notes into the structured L2 (`Distilled`) contract.

@@ -2,7 +2,7 @@
 //!
 //! Extracted from `server.rs` (which exceeded the 1500-line bloat gate): the
 //! BM25 / vector / graph retrievers, the fixed-stage `run_pipeline`
-//! (transform -> retrieve -> fuse -> rerank -> exclude -> truncate), the
+//! (transform -> retrieve -> fuse -> rerank -> exclude -> outdated -> truncate), the
 //! legacy `run_search_mode` dispatch, and the rerank/exclude/graph helpers.
 //! These are `impl OracleMcpServer` methods living in a child module; they
 //! reach `server.rs`'s private consts and sibling helper methods directly.
@@ -11,7 +11,7 @@ use super::{GRAPH_HOP_DECAY, OracleMcpServer, RERANK_TEXT_MAX_CHARS};
 use crate::config::{ExcludeConfig, GraphAlgorithm, RerankConfig, RerankText, RetrievalConfig};
 use crate::tools::SearchMode;
 use rmcp::ErrorData as McpError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -47,6 +47,9 @@ pub struct PipelineRun {
     pub rerank: RerankRun,
     /// The best cross-encoder score. `None` unless `rerank` is `Ran`.
     pub rerank_top_score: Option<f32>,
+    /// Rows a later note replaced, whose replacement is not a candidate for
+    /// this query: path to replacement. Empty unless `retrieval.outdated` is on.
+    pub outdated_by: HashMap<String, String>,
     /// Retrieval wall-clock. The query transform and any wait for the index
     /// mutex come before it and are not counted.
     pub latency: Duration,
@@ -162,6 +165,16 @@ fn chunk_winners(per_variant: &[Vec<VectorHit>]) -> ChunkWinners {
         .filter(|hit| hit.kind == EmbeddingKind::TranscriptChunk)
         .map(|hit| (hit.note_path.clone(), hit.chunk_index))
         .collect()
+}
+
+/// Drop each flagged path whose replacement is also in `paths`, and its entry
+/// in `outdated_by`, which is left holding the flagged paths that stay. Every
+/// flag is read against the list as it came in, so in a chain only the last
+/// note present stays.
+fn drop_replaced(paths: &mut Vec<String>, outdated_by: &mut HashMap<String, String>) {
+    let candidates: HashSet<String> = paths.iter().cloned().collect();
+    paths.retain(|path| outdated_by.get(path).is_none_or(|by| !candidates.contains(by)));
+    outdated_by.retain(|_, by| !candidates.contains(by));
 }
 
 /// How many candidates a retriever pulls for a call: its configured depth, or
@@ -548,7 +561,7 @@ impl OracleMcpServer {
 
     /// Compose the configured retrieval pipeline for a query that arrived with
     /// no explicit `mode`. Stage order is fixed:
-    /// `transform -> retrieve -> fuse -> rerank -> exclude -> truncate`. Each
+    /// `transform -> retrieve -> fuse -> rerank -> exclude -> outdated -> truncate`. Each
     /// method/stage is gated by its `enabled` flag in `cfg`. Shares the BM25 /
     /// vector / graph primitives with `run_search_mode`, so the legacy modes and
     /// the configured pipeline never diverge.
@@ -594,6 +607,7 @@ impl OracleMcpServer {
             extra_graph = cfg.rerank.extra.graph.enabled,
             extra_bm25 = cfg.rerank.extra.bm25.enabled,
             transform = cfg.query_transform.enabled,
+            outdated = cfg.outdated.enabled,
             limit,
             "run_pipeline"
         );
@@ -666,6 +680,7 @@ impl OracleMcpServer {
                 rows: Vec::new(),
                 rerank: RerankRun::Off,
                 rerank_top_score: None,
+                outdated_by: HashMap::new(),
                 latency: started.elapsed(),
             });
         }
@@ -699,7 +714,15 @@ impl OracleMcpServer {
 
         // Stage 5 - exclude filters: drop stub (quality=low) and short-body
         // notes from the fused candidates, in rank order.
-        let kept_paths = self.apply_exclude_filters(db, &reranked.paths, &cfg.exclude)?;
+        let mut kept_paths = self.apply_exclude_filters(db, &reranked.paths, &cfg.exclude)?;
+
+        // After the exclude filters, so a replacement they drop never costs the
+        // result the older note as well.
+        let mut outdated_by = HashMap::new();
+        if cfg.outdated.enabled {
+            outdated_by = db.outdated_among(&kept_paths).map_err(Self::err)?;
+            drop_replaced(&mut kept_paths, &mut outdated_by);
+        }
 
         // Stage 6 - truncate to `limit`, resolve to NoteRows in rank order.
         let final_paths: Vec<String> = kept_paths.into_iter().take(limit as usize).collect();
@@ -708,6 +731,7 @@ impl OracleMcpServer {
             rows,
             rerank: reranked.run,
             rerank_top_score: reranked.top_score,
+            outdated_by,
             latency: started.elapsed(),
         })
     }

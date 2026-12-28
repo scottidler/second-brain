@@ -150,6 +150,20 @@ fn graph_rebuild_parses_into_opts_and_conflicts_with_backfill() {
 }
 
 #[derive(Parser)]
+struct OutdatedHarness {
+    #[command(flatten)]
+    outdated: OutdatedArgs,
+}
+
+#[test]
+fn outdated_scans_by_default_and_clears_on_request() {
+    let parse = |argv: &[&str]| OutdatedHarness::try_parse_from(argv).expect("parse").outdated;
+    let clear = |argv: &[&str]| opts::OutdatedOpts::from(&parse(argv)).clear;
+    assert!(!clear(&["sb"]));
+    assert!(clear(&["sb", "--clear"]));
+}
+
+#[derive(Parser)]
 struct TopicsHarness {
     #[command(flatten)]
     topics: TopicsArgs,

@@ -12,6 +12,7 @@ use vault::search::{BatchUpsert, Edge, EmbeddingKind, MockReranker, SearchIndex}
 
 mod extra;
 mod matched;
+mod outdated;
 mod tombstone;
 
 fn seed(db: &SearchIndex, path: &str, body: &str) {

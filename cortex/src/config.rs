@@ -23,6 +23,7 @@ pub struct Config {
     pub graph: GraphConfig,
     pub entities: EntitiesConfig,
     pub topics: TopicsConfig,
+    pub outdated: OutdatedConfig,
     pub tags: TagsSection,
     /// Root of borg's per-trace staging directories. cortex reads
     /// `<staging-root>/<trace>/distilled.yml` READ-ONLY from two places: the
@@ -76,6 +77,7 @@ impl Default for Config {
             graph: GraphConfig::default(),
             entities: EntitiesConfig::default(),
             topics: TopicsConfig::default(),
+            outdated: OutdatedConfig::default(),
             tags: TagsSection::default(),
             staging_root: vault::paths::borg_stages_dir(),
             archive_root: vault::paths::borg_sources_dir(),
@@ -161,6 +163,40 @@ impl Default for TopicsConfig {
                 NoteType::System,
                 NoteType::Moc,
             ],
+        }
+    }
+}
+
+/// Knobs for the staleness scan (`cortex::outdated`,
+/// `docs/plan/2026-12-27-oracle-measured-experiments.md`): which session notes
+/// a later session of the same repo replaced, by LLM judges.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct OutdatedConfig {
+    /// Run the scan in the daemon. `sb cortex outdated` runs one either way.
+    pub enabled: bool,
+    /// The lowest `semantic` edge weight that makes two notes a candidate pair.
+    pub min_weight: f64,
+    /// Fabric model names. A note is flagged only when every one says so.
+    pub judge_models: Vec<String>,
+    /// Judge calls in flight. Fabric lists every vendor's models on each call,
+    /// and Gemini limits that listing per minute: at 12 some calls failed.
+    pub workers: usize,
+    /// Per-call fabric timeout (seconds).
+    pub timeout_secs: u64,
+    /// Daemon cadence (seconds). A scan with nothing new makes no judge call.
+    pub interval_secs: u64,
+}
+
+impl Default for OutdatedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_weight: 0.85,
+            judge_models: vec!["gemini-2.5-pro".to_string(), "claude-sonnet-5".to_string()],
+            workers: 4,
+            timeout_secs: 120,
+            interval_secs: 3_600,
         }
     }
 }
@@ -1176,9 +1212,9 @@ impl Config {
         Ok(config)
     }
 
-    /// The six per-call timeouts a stop can wait out, by config path, in the
+    /// The per-call timeouts a stop can wait out, by config path, in the
     /// order a tie resolves to.
-    pub fn per_call_timeouts(&self) -> [(&'static str, u64); 6] {
+    pub fn per_call_timeouts(&self) -> [(&'static str, u64); 7] {
         [
             ("fabric.timeout-secs", self.fabric.timeout_secs),
             ("entities.fabric-timeout-secs", self.entities.fabric_timeout_secs),
@@ -1189,6 +1225,7 @@ impl Config {
             ),
             ("actions.intel.llm-timeout-secs", self.actions.intel.llm_timeout_secs),
             ("tags.classifier.timeout-secs", self.tags.classifier.timeout_secs),
+            ("outdated.timeout-secs", self.outdated.timeout_secs),
         ]
     }
 
@@ -1203,7 +1240,7 @@ impl Config {
                 Some(b) if b.1 >= cur.1 => Some(b),
                 _ => Some(cur),
             })
-            .expect("six timeouts are never empty");
+            .expect("the timeout list is never empty");
         let shortfall = StopBudgetShortfall {
             stop_timeout_secs: self.daemon.stop_timeout_secs,
             timeout_key,

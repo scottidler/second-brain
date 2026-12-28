@@ -84,6 +84,9 @@ pub enum Command {
     /// Assign notes to topics against frozen centroids (--train makes a new
     /// generation, --clear backs out)
     Topics(TopicsArgs),
+    /// Judge which session notes a later session replaced (--clear drops the
+    /// flags and keeps the judgments)
+    Outdated(OutdatedArgs),
     /// Merge or cross-link same-slug harvest session notes (dry-run unless --apply)
     Associate(AssociateArgs),
     /// Stub/refresh entity hub notes (concepts, creators, sources, dense tags)
@@ -490,6 +493,21 @@ impl From<&TopicsArgs> for opts::TopicsOpts {
 }
 
 #[derive(Args)]
+pub struct OutdatedArgs {
+    /// Drop every outdated flag instead of scanning. Judgments are kept.
+    #[arg(long)]
+    pub clear: bool,
+    /// Output format. Default: yaml on a TTY, json when piped
+    #[arg(long, value_enum, ignore_case = true)]
+    pub format: Option<crate::cli::output::Format>,
+}
+impl From<&OutdatedArgs> for opts::OutdatedOpts {
+    fn from(a: &OutdatedArgs) -> Self {
+        Self { clear: a.clear }
+    }
+}
+
+#[derive(Args)]
 pub struct AssociateArgs {
     /// Execute the plan: merge/cross-link same-slug session note groups
     /// (default: dry-run reporting what would happen, writes zero bytes).
@@ -744,6 +762,13 @@ impl CortexCli {
                 let report = cortex::topics::run(&config, &(&a).into())?;
                 crate::cli::output::emit(&report, a.format)?;
                 if report.status == vault::search::TopicStatus::Stale {
+                    return Err(crate::error::SilentFailure.into());
+                }
+            }
+            Command::Outdated(a) => {
+                let report = cortex::outdated::run(&config, &(&a).into(), &cortex::shutdown::StopHandle::never())?;
+                crate::cli::output::emit(&report, a.format)?;
+                if report.judge_failures > 0 {
                     return Err(crate::error::SilentFailure.into());
                 }
             }

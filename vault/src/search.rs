@@ -369,6 +369,9 @@ pub use topic::{
 
 mod graph;
 
+mod outdated;
+pub use outdated::{JudgmentKey, NoteOutdated, OutdatedLabel, OutdatedNote, OutdatedPair};
+
 mod revision;
 pub use revision::vector_hash;
 

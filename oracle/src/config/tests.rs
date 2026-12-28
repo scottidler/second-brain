@@ -427,3 +427,12 @@ fn rerank_extra_bm25_defaults_off_and_parses() {
         assert!(serde_yaml::from_str::<Config>(bad).is_err(), "{bad:?} must be rejected");
     }
 }
+
+#[test]
+fn the_outdated_filter_parses_and_refuses_an_unknown_key() {
+    let parse = |yaml: &str| serde_yaml::from_str::<Config>(yaml);
+    assert!(!parse("retrieval: {}").expect("parse").retrieval.outdated.enabled);
+    let on = parse("retrieval:\n  outdated:\n    enabled: true\n").expect("parse");
+    assert!(on.retrieval.outdated.enabled);
+    assert!(parse("retrieval:\n  outdated:\n    drop: true\n").is_err());
+}

@@ -92,6 +92,7 @@ fn a_reranked_run_logs_its_top_score_and_latency() {
         rows: Vec::new(),
         rerank: RerankRun::Ran,
         rerank_top_score: Some(1.5),
+        outdated_by: Default::default(),
         latency: Duration::from_millis(250),
     };
     server.log_search(&Caller::cli(), &req, "configured", 10, &run);

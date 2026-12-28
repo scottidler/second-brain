@@ -176,6 +176,10 @@ pub(crate) const PATTERNS: &[(&str, &str)] = &[
         include_str!("../../../borg/patterns/judge-distillation.md"),
     ),
     (
+        "judge-outdated.md",
+        include_str!("../../../borg/patterns/judge-outdated.md"),
+    ),
+    (
         "judge-relevance.md",
         include_str!("../../../borg/patterns/judge-relevance.md"),
     ),

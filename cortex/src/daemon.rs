@@ -224,6 +224,9 @@ async fn start_watching(vault_root: &Path, config: &Config) -> Result<()> {
     let mut topics_interval = tokio::time::interval(Duration::from_secs(config.topics.interval_secs));
     topics_interval.tick().await; // consume the immediate first tick
 
+    let mut outdated_interval = tokio::time::interval(Duration::from_secs(config.outdated.interval_secs));
+    outdated_interval.tick().await; // consume the immediate first tick
+
     // LLM entity-discovery pass. Daily by default; LLM-bound and
     // bounded by `entities.max_per_run`, so it never fans unbounded calls.
     let mut entities_interval = tokio::time::interval(Duration::from_secs(config.entities.discover_interval_secs));
@@ -381,6 +384,18 @@ async fn start_watching(vault_root: &Path, config: &Config) -> Result<()> {
                     }
                     Ok(_) => {}
                     Err(e) => log::error!("daemon topics tick failed: {e}"),
+                }
+            }
+            _ = outdated_interval.tick() => {
+                // Staleness scan, off by default; block_in_place because a new
+                // pair costs blocking Fabric calls.
+                match tokio::task::block_in_place(|| crate::outdated::daemon_tick(config, &stop)) {
+                    Ok(Some(report)) if report.judge_calls > 0 || report.stopped => log::info!(
+                        "daemon outdated tick: pairs={} judge_calls={} judge_failures={} outdated={} stopped={}",
+                        report.pairs, report.judge_calls, report.judge_failures, report.outdated.len(), report.stopped,
+                    ),
+                    Ok(_) => {}
+                    Err(e) => log::error!("daemon outdated tick failed: {e:#}"),
                 }
             }
             _ = graph_interval.tick() => {

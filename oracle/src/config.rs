@@ -129,6 +129,8 @@ pub struct RetrievalConfig {
     pub query_transform: QueryTransformConfig,
     /// Structural result-shape filters applied post-fusion.
     pub exclude: ExcludeConfig,
+    /// Session notes a later session replaced (off by default).
+    pub outdated: OutdatedFilter,
 }
 
 /// The three retrievers and their tuning. Each carries its own `enabled`
@@ -478,6 +480,15 @@ impl Default for QueryTransformConfig {
             variants: default_transform_variants(),
         }
     }
+}
+
+/// Whether search acts on the `note_outdated` flags cortex writes.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct OutdatedFilter {
+    /// Drop a flagged note when its replacement is a candidate too, and mark
+    /// it with `outdated-by` when it is not.
+    pub enabled: bool,
 }
 
 /// Structural result-shape filters, applied post-fusion.

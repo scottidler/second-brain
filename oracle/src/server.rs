@@ -421,6 +421,7 @@ impl OracleMcpServer {
                         rows,
                         rerank: RerankRun::Off,
                         rerank_top_score: None,
+                        outdated_by: Default::default(),
                         latency: started.elapsed(),
                     })
                 }
@@ -441,7 +442,17 @@ impl OracleMcpServer {
         let mode_label = req.mode.map(crate::eval::mode_label).unwrap_or("configured");
         self.log_search(&caller, &req, mode_label, limit, &run);
 
-        let results: Vec<serde_json::Value> = run.rows.iter().map(|n| Self::format_note(n, &detail_level)).collect();
+        let results: Vec<serde_json::Value> = run
+            .rows
+            .iter()
+            .map(|note| {
+                let mut result = Self::format_note(note, &detail_level);
+                if let Some(by) = run.outdated_by.get(&note.path) {
+                    result["outdated-by"] = json!(by);
+                }
+                result
+            })
+            .collect();
 
         Ok(CallToolResult::success(vec![Content::json(json!({
             "count": results.len(),
