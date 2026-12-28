@@ -38,6 +38,9 @@ pub struct VectorHit {
     pub kind: EmbeddingKind,
     /// The winning row's index within its kind.
     pub chunk_index: u32,
+    /// The winning row's `vector_hash`. A re-embed can put another chunk at the
+    /// same index, so the index alone does not name the row that was scored.
+    pub vector_hash: String,
 }
 
 /// Discriminates summary, transcript-chunk, and claim rows in
@@ -269,7 +272,7 @@ pub(super) fn vector_filter(
     status: Option<&str>,
 ) -> Filter {
     Filter::new(
-        "SELECT e.note_path, e.embedding, e.dim, e.kind, e.chunk_index
+        "SELECT e.note_path, e.embedding, e.dim, e.kind, e.chunk_index, e.vector_hash
              FROM note_embeddings e
              JOIN notes n ON n.path = e.note_path
              WHERE e.model_version = ?",
@@ -340,8 +343,9 @@ impl SearchIndex {
         // Walk every row, compute distance, and reduce-by-note via min.
         // A HashMap is faster than a Vec<(path,best)> linear scan once
         // candidate counts cross ~500.
-        use std::collections::HashMap;
-        let mut best: HashMap<String, (f32, EmbeddingKind, u32)> = HashMap::new();
+        use std::collections::{HashMap, hash_map::Entry};
+        type Rank = (f32, EmbeddingKind, u32);
+        let mut best: HashMap<String, (Rank, String)> = HashMap::new();
         let mut rows = stmt.query(rusqlite::params_from_iter(&f.params))?;
         while let Some(row) = rows.next()? {
             let note_path: String = row.get(0)?;
@@ -358,23 +362,32 @@ impl SearchIndex {
             let kind: String = row.get(3)?;
             let dot = dot_product_from_bytes(query_vec, &bytes);
             let distance = 1.0_f32 - dot + offsets.for_kind(&kind)?;
-            let row = (distance, EmbeddingKind::from_column(&kind)?, row.get(4)?);
-            best.entry(note_path)
-                .and_modify(|b| {
-                    if row < *b {
-                        *b = row;
-                    }
-                })
-                .or_insert(row);
+            let rank: Rank = (distance, EmbeddingKind::from_column(&kind)?, row.get(4)?);
+            // Read only for a row that takes the lead, not for the whole scan.
+            let hash = |note_path: &str| -> Result<String> {
+                row.get::<_, Option<String>>(5)?.ok_or_else(|| unhashed_row(note_path))
+            };
+            match best.entry(note_path) {
+                Entry::Occupied(mut lead) if rank < lead.get().0 => {
+                    let hash = hash(lead.key())?;
+                    lead.insert((rank, hash));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    let hash = hash(slot.key())?;
+                    slot.insert((rank, hash));
+                }
+            }
         }
 
         let mut hits: Vec<VectorHit> = best
             .into_iter()
-            .map(|(note_path, (distance, kind, chunk_index))| VectorHit {
+            .map(|(note_path, ((distance, kind, chunk_index), vector_hash))| VectorHit {
                 note_path,
                 distance,
                 kind,
                 chunk_index,
+                vector_hash,
             })
             .collect();
         // Distance asc, then note_path asc as a stable tiebreaker. Without it,
@@ -1074,12 +1087,26 @@ impl SearchIndex {
     }
 
     /// The `text` of one row of the active model: the row a [`VectorHit`]
-    /// names. `None` when it is gone (cortex re-embedded the note since).
-    pub fn embedding_row_text(&self, note_path: &str, kind: EmbeddingKind, chunk_index: u32) -> Result<Option<String>> {
+    /// names. `None` when cortex removed it or put another vector in its place
+    /// since the hit was scored.
+    pub fn embedding_row_text(
+        &self,
+        note_path: &str,
+        kind: EmbeddingKind,
+        chunk_index: u32,
+        vector_hash: &str,
+    ) -> Result<Option<String>> {
         optional_row(self.conn.query_row(
             "SELECT text FROM note_embeddings
-                 WHERE note_path = ?1 AND kind = ?2 AND chunk_index = ?3 AND model_version = ?4",
-            params![note_path, kind.as_str(), chunk_index, self.active_embedding_model()?],
+                 WHERE note_path = ?1 AND kind = ?2 AND chunk_index = ?3 AND model_version = ?4
+                   AND vector_hash = ?5",
+            params![
+                note_path,
+                kind.as_str(),
+                chunk_index,
+                self.active_embedding_model()?,
+                vector_hash
+            ],
             |row| row.get(0),
         ))
     }

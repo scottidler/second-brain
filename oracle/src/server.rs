@@ -265,7 +265,8 @@ impl OracleMcpServer {
     }
 
     /// Look up `NoteRow`s for an ordered list of paths. Preserves order
-    /// (callers pass an RRF-ranked list) and silently skips paths that
+    /// (callers pass an RRF-ranked list), keeps merge tombstones (a search
+    /// resolves through `resolve_live_paths`), and skips paths that
     /// no longer resolve (a note may have been deleted between embed
     /// time and query time).
     fn resolve_note_paths<'a, I>(db: &::vault::search::SearchIndex, paths: I) -> Result<Vec<NoteRow>, McpError>

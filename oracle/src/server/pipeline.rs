@@ -145,8 +145,15 @@ fn settle_rerank_outcome(outcome: RerankOutcome, streak: &AtomicU32, disabled: &
     }
 }
 
-/// Note path to the index of the transcript chunk that won the note.
-type ChunkWinners = HashMap<String, u32>;
+/// The transcript chunk that won a note, as the vector scan read it.
+#[derive(Debug, PartialEq, Eq)]
+struct WonChunk {
+    index: u32,
+    vector_hash: String,
+}
+
+/// Note path to the chunk that won the note.
+type ChunkWinners = HashMap<String, WonChunk>;
 
 /// The notes a transcript chunk won across the query variants' hit lists. A
 /// note several variants found is decided by its closest row.
@@ -163,7 +170,13 @@ fn chunk_winners(per_variant: &[Vec<VectorHit>]) -> ChunkWinners {
     }
     best.into_values()
         .filter(|hit| hit.kind == EmbeddingKind::TranscriptChunk)
-        .map(|hit| (hit.note_path.clone(), hit.chunk_index))
+        .map(|hit| {
+            let won = WonChunk {
+                index: hit.chunk_index,
+                vector_hash: hit.vector_hash.clone(),
+            };
+            (hit.note_path.clone(), won)
+        })
         .collect()
 }
 
@@ -184,6 +197,23 @@ fn retrieval_depth(configured: u32, limit: u32) -> u32 {
 }
 
 impl OracleMcpServer {
+    /// `paths` without the notes merged away since the list was read.
+    fn drop_tombstones(db: &SearchIndex, mut paths: Vec<String>) -> Result<Vec<String>, McpError> {
+        let tombstones = db.tombstones_among(&paths).map_err(Self::err)?;
+        paths.retain(|path| !tombstones.contains(path));
+        Ok(paths)
+    }
+
+    /// [`Self::resolve_note_paths`] for search results: the retrievers leave
+    /// merge tombstones out, and a note can become one before it is resolved.
+    fn resolve_live_paths(db: &SearchIndex, paths: Vec<String>) -> Result<Vec<NoteRow>, McpError> {
+        db.read_snapshot(|| {
+            let live = Self::drop_tombstones(db, paths)?;
+            Self::resolve_note_paths(db, live.iter().map(String::as_str))
+        })
+        .map_err(Self::err)?
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bm25_paths(
         &self,
@@ -400,7 +430,7 @@ impl OracleMcpServer {
                 .map_err(Self::err),
             SearchMode::Vector => {
                 let paths = self.vector_paths(db, query, tags, tags_all, note_type, status, limit)?;
-                Self::resolve_note_paths(db, paths.iter().map(|p| p.as_str()))
+                Self::resolve_live_paths(db, paths)
             }
             SearchMode::Hybrid => {
                 let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
@@ -411,7 +441,7 @@ impl OracleMcpServer {
                     vault::search::RRF_K,
                     limit as usize,
                 );
-                Self::resolve_note_paths(db, fused.iter().map(|h| h.note_path.as_str()))
+                Self::resolve_live_paths(db, fused.into_iter().map(|h| h.note_path).collect())
             }
             SearchMode::Graph | SearchMode::GraphHybrid => self.graph_dispatch(
                 db,
@@ -491,7 +521,7 @@ impl OracleMcpServer {
         } else {
             vault::search::reciprocal_rank_fusion(&[&seed_paths, &graph_paths], vault::search::RRF_K, limit as usize)
         };
-        Self::resolve_note_paths(db, fused.iter().map(|h| h.note_path.as_str()))
+        Self::resolve_live_paths(db, fused.into_iter().map(|h| h.note_path).collect())
     }
 
     /// Run the operator-configured pipeline (`self.config.retrieval`). The
@@ -712,21 +742,31 @@ impl OracleMcpServer {
             Reranked::unscored(fused_paths, RerankRun::Off)
         };
 
-        // Stage 5 - exclude filters: drop stub (quality=low) and short-body
-        // notes from the fused candidates, in rank order.
-        let mut kept_paths = self.apply_exclude_filters(db, &reranked.paths, &cfg.exclude)?;
+        // The rest reads one snapshot, taken after inference: a note merged
+        // away while the query was embedded or reranked is dropped here, and
+        // no stage below sees another state of the index than the one before.
+        let candidates = reranked.paths;
+        let (rows, outdated_by) = db
+            .read_snapshot(|| -> Result<_, McpError> {
+                let live = Self::drop_tombstones(db, candidates)?;
 
-        // After the exclude filters, so a replacement they drop never costs the
-        // result the older note as well.
-        let mut outdated_by = HashMap::new();
-        if cfg.outdated.enabled {
-            outdated_by = db.outdated_among(&kept_paths).map_err(Self::err)?;
-            drop_replaced(&mut kept_paths, &mut outdated_by);
-        }
+                // Stage 5 - exclude filters: drop stub (quality=low) and
+                // short-body notes from the candidates, in rank order.
+                let mut kept_paths = self.apply_exclude_filters(db, &live, &cfg.exclude)?;
 
-        // Stage 6 - truncate to `limit`, resolve to NoteRows in rank order.
-        let final_paths: Vec<String> = kept_paths.into_iter().take(limit as usize).collect();
-        let rows = Self::resolve_note_paths(db, final_paths.iter().map(|p| p.as_str()))?;
+                // After the exclude filters, so a replacement they drop never
+                // costs the result the older note as well.
+                let mut outdated_by = HashMap::new();
+                if cfg.outdated.enabled {
+                    outdated_by = db.outdated_among(&kept_paths).map_err(Self::err)?;
+                    drop_replaced(&mut kept_paths, &mut outdated_by);
+                }
+
+                // Stage 6 - truncate to `limit`, resolve to NoteRows in rank order.
+                let page = kept_paths.iter().take(limit as usize).map(String::as_str);
+                Ok((Self::resolve_note_paths(db, page)?, outdated_by))
+            })
+            .map_err(Self::err)??;
         Ok(PipelineRun {
             rows,
             rerank: reranked.run,
@@ -970,17 +1010,21 @@ impl OracleMcpServer {
         Ok(RerankOutcome::Reordered(out, top_score))
     }
 
-    /// The text of the chunk that won `path`, if one did. A row cortex replaced
-    /// since the vector scan is a WARN and `None`, so the search still answers.
+    /// The text of the chunk that won `path`, if one did. A row cortex removed or
+    /// replaced since the vector scan is a WARN and `None`, so the search still
+    /// answers and never scores a text the vector did not come from.
     fn matched_chunk(db: &SearchIndex, path: &str, winners: &ChunkWinners) -> Result<Option<String>, McpError> {
-        let Some(&chunk_index) = winners.get(path) else {
+        let Some(won) = winners.get(path) else {
             return Ok(None);
         };
         let text = db
-            .embedding_row_text(path, EmbeddingKind::TranscriptChunk, chunk_index)
+            .embedding_row_text(path, EmbeddingKind::TranscriptChunk, won.index, &won.vector_hash)
             .map_err(Self::err)?;
         if text.is_none() {
-            warn!("rerank: chunk {chunk_index} of {path} is gone; scoring its summary");
+            warn!(
+                "rerank: chunk {} of {path} was re-embedded or removed; scoring its summary",
+                won.index
+            );
         }
         Ok(text)
     }

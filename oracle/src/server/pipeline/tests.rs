@@ -624,6 +624,48 @@ fn mock_embedder() -> Arc<MockEmbedder> {
     Arc::new(MockEmbedder::new(64, MOCK_MODEL))
 }
 
+/// [`mock_embedder`] that runs `meanwhile` before it embeds `on`: another
+/// connection's write between two reads of one search.
+struct MeanwhileEmbedder<F> {
+    on: &'static str,
+    meanwhile: F,
+    inner: Arc<MockEmbedder>,
+}
+
+impl<F: Fn() + Send + Sync> MeanwhileEmbedder<F> {
+    fn new(on: &'static str, meanwhile: F) -> Self {
+        Self {
+            on,
+            meanwhile,
+            inner: mock_embedder(),
+        }
+    }
+}
+
+impl<F: Fn() + Send + Sync> EmbeddingModel for MeanwhileEmbedder<F> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn model_version(&self) -> &str {
+        self.inner.model_version()
+    }
+    fn embed_one(&self, text: &str) -> eyre::Result<Vec<f32>> {
+        if text == self.on {
+            (self.meanwhile)();
+        }
+        self.inner.embed_one(text)
+    }
+    fn max_input_tokens(&self) -> usize {
+        self.inner.max_input_tokens()
+    }
+    fn count_tokens(&self, text: &str) -> eyre::Result<usize> {
+        self.inner.count_tokens(text)
+    }
+    fn chunk(&self, prefix: &str, text: &str) -> eyre::Result<Vec<String>> {
+        self.inner.chunk(prefix, text)
+    }
+}
+
 fn matching_path(i: usize) -> String {
     format!("notes/m{i:02}.md")
 }

@@ -954,6 +954,8 @@ fn search_vector_names_the_row_that_won() {
         let hits = index
             .search_vector(&q, 10, None, false, None, None, &KindOffsets::default())
             .expect("search");
+        let stored = vector_hash(&encode_embedding_bytes(&q));
+        assert_eq!(hits[0].vector_hash, stored, "the winner's own vector: {query}");
         (hits[0].kind, hits[0].chunk_index)
     };
     assert_eq!(winner("alpha one"), (EmbeddingKind::Summary, 0));
@@ -976,13 +978,17 @@ fn search_vector_names_the_row_that_won() {
 fn row_text_is_the_named_row_of_the_active_model() {
     let (mut index, m) = chunked_note("alpha one", ["beta two", "gamma three", "delta four"]);
     let chunk = EmbeddingKind::TranscriptChunk;
-    let row = |index: &SearchIndex, i: u32| index.embedding_row_text("notes/v.md", chunk, i).expect("read");
+    let hash = |text: &str| vector_hash(&encode_embedding_bytes(&m.embed_one(text).expect("embed")));
+    let gamma = hash("gamma three");
+    let row = |index: &SearchIndex, i: u32| index.embedding_row_text("notes/v.md", chunk, i, &gamma).expect("read");
     assert_eq!(row(&index, 1).as_deref(), Some("gamma three"));
     assert_eq!(row(&index, 9), None);
     assert_eq!(
         index.embedding_texts("notes/v.md", chunk).expect("texts"),
         ["beta two", "gamma three", "delta four"]
     );
+
+    assert_eq!(row(&index, 0), None, "another row's vector");
 
     index.set_active_embedding("another-model", m.dim()).expect("set");
     assert_eq!(row(&index, 1), None, "a row of another model is not this model's text");

@@ -196,3 +196,33 @@ mod vectors {
         assert_eq!(targets(&index), [DEAD]);
     }
 }
+
+#[test]
+fn tombstones_among_names_the_merged_notes_of_a_list() {
+    let index = live_and_dead();
+    let list = [LIVE, DEAD, "notes/gone.md"].map(String::from);
+    let dead = index.tombstones_among(&list).expect("read");
+    assert_eq!(dead.into_iter().collect::<Vec<_>>(), [DEAD]);
+    assert!(index.tombstones_among(&[]).expect("no paths").is_empty());
+}
+
+/// The first read fixes what the later ones see.
+#[test]
+fn a_read_snapshot_sees_no_commit_of_another_connection() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("oracle.db");
+    let index = SearchIndex::open(&path).expect("open");
+    index_note(&index, LIVE, None);
+    let other = SearchIndex::open(&path).expect("open");
+    let list = [LIVE.to_string()];
+    let count = || index.tombstones_among(&list).expect("read").len();
+    let seen = index
+        .read_snapshot(|| {
+            let before = count();
+            other.set_test_superseded_by(LIVE, "survivor").expect("merge");
+            (before, count())
+        })
+        .expect("snapshot");
+    assert_eq!(seen, (0, 0));
+    assert_eq!(count(), 1, "the snapshot is closed");
+}

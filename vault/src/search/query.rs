@@ -1,4 +1,4 @@
-use super::filter::Filter;
+use super::filter::{Filter, TOMBSTONE_PATHS};
 use super::*;
 use rusqlite::types::Value;
 
@@ -122,6 +122,20 @@ impl super::SearchIndex {
             params![path],
             NoteRow::from_row,
         ))
+    }
+
+    /// The merge tombstones among `paths`. A ranked list was filtered when it
+    /// was read, and a note can be merged away since.
+    pub fn tombstones_among(&self, paths: &[String]) -> Result<HashSet<String>> {
+        let marks = vec!["?"; paths.len()].join(", ");
+        let out = self
+            .conn
+            .prepare(&format!(
+                "SELECT path FROM notes WHERE path IN ({marks}) AND path IN ({TOMBSTONE_PATHS})"
+            ))?
+            .query_map(rusqlite::params_from_iter(paths), |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
 
     /// Read the Doc 3 signal triple for `path`: `(search_hit_count,

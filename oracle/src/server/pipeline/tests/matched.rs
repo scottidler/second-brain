@@ -38,7 +38,10 @@ fn long_summary() -> String {
 }
 
 fn index() -> SearchIndex {
-    let mut db = SearchIndex::open_memory().expect("db");
+    fill(SearchIndex::open_memory().expect("db"))
+}
+
+fn fill(mut db: SearchIndex) -> SearchIndex {
     let m = mock_embedder();
     db.set_active_embedding(m.model_version(), m.dim()).expect("active");
     let mut note = |path: &str, note_type: &str, summary: &str, rows: &[(EmbeddingKind, u32, &str)]| {
@@ -123,6 +126,14 @@ fn hit(path: &str, distance: f32, kind: EmbeddingKind, chunk_index: u32) -> Vect
         distance,
         kind,
         chunk_index,
+        vector_hash: format!("hash-{chunk_index}"),
+    }
+}
+
+fn won(index: u32) -> WonChunk {
+    WonChunk {
+        index,
+        vector_hash: format!("hash-{index}"),
     }
 }
 
@@ -133,14 +144,14 @@ fn the_closest_row_of_any_query_variant_wins_the_note() {
         vec![hit("a", 0.5, chunk, 1), hit("b", 0.2, chunk, 4)],
         vec![hit("a", 0.3, chunk, 7), hit("b", 0.1, summary, 0)],
     ]);
-    assert_eq!(winners, ChunkWinners::from([("a".to_string(), 7)]));
+    assert_eq!(winners, ChunkWinners::from([("a".to_string(), won(7))]));
 }
 
 /// Cortex can re-embed a note between the vector scan and the text read.
 #[test]
 fn a_chunk_that_is_gone_falls_back_to_the_summary() {
     let db = index();
-    let gone = ChunkWinners::from([(SESSION.to_string(), 0)]);
+    let gone = ChunkWinners::from([(SESSION.to_string(), won(0))]);
     let reranker = RecordingReranker::default();
     let fused = vec![SESSION.to_string(), ARTICLE.to_string()];
     let outcome =
@@ -150,4 +161,49 @@ fn a_chunk_that_is_gone_falls_back_to_the_summary() {
         *reranker.docs.lock().expect("lock"),
         ["zebra crossing notes", "the body"]
     );
+}
+
+/// Cortex re-embeds the video on its own connection after the first query
+/// variant was scanned, and the chunk at the winning index is another text.
+/// The note is scored on its summary, never on the chunk that did not win.
+#[test]
+fn a_chunk_replaced_at_the_same_index_falls_back_to_the_summary() {
+    let served_with = |replace: bool| {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("oracle.db");
+        let db = fill(SearchIndex::open(&path).expect("open"));
+        let cortex = Mutex::new(SearchIndex::open(&path).expect("second connection"));
+        let embedder = MeanwhileEmbedder::new("second variant", move || {
+            if replace {
+                let m = mock_embedder();
+                let texts = ["one", "two", "three"].map(|t| (t.to_string(), m.embed_one(t).expect("embed")));
+                let mut cortex = cortex.lock().expect("lock");
+                cortex
+                    .swap_transcript_chunks(VIDEO, &texts, m.model_version(), 100)
+                    .expect("re-embed");
+            }
+        });
+        let mut retrieval = retrieval_with(true, false, false);
+        retrieval.rerank = rerank_cfg(50, u64::MAX);
+        retrieval.rerank.text = RerankText::Matched;
+        let reranker = Arc::new(RecordingReranker::default());
+        let server = limit_server(db, retrieval.clone())
+            .with_query_embedder(Arc::new(embedder))
+            .with_reranker(reranker.clone());
+        let handle = server.db_handle();
+        let guard = handle.lock().expect("lock");
+        let queries = [QUERY, "second variant"].map(String::from);
+        server
+            .run_pipeline_traced(&guard, &retrieval, QUERY, &queries, None, false, None, None, 10)
+            .expect("pipeline");
+        reranker.docs.lock().expect("lock").clone()
+    };
+    let summary: String = long_summary().chars().take(2000).collect();
+    assert!(
+        served_with(false).contains(&CHUNKS[1].to_string()),
+        "the chunk still holds"
+    );
+    let docs = served_with(true);
+    assert!(docs.contains(&summary), "{docs:?}");
+    assert!(!docs.contains(&"two".to_string()), "{docs:?}");
 }

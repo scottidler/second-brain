@@ -468,6 +468,17 @@ impl SearchIndex {
         Ok(index)
     }
 
+    /// Run `f` with every read inside one read transaction, so another
+    /// connection's commit is seen by all of them or by none. `f` must neither
+    /// write nor open a transaction. Keep inference out of it: an open snapshot
+    /// stops the WAL from being checkpointed past it.
+    pub fn read_snapshot<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f();
+        tx.finish()?;
+        Ok(out)
+    }
+
     // --- Governance & Health Methods ---
 }
 
