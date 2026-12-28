@@ -454,3 +454,47 @@ fn the_outdated_scan_is_off_by_default_with_two_judges() {
     assert_eq!(cfg.outdated.min_weight, 0.85, "an unset key keeps its default");
     assert!(serde_yaml::from_str::<Config>("outdated:\n  judges: [one]\n").is_err());
 }
+
+/// Tokio's `interval` panics on a zero period, enabled feature or not.
+#[test]
+fn a_zero_daemon_interval_is_refused_at_load_by_its_key() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let path = dir.path().join("cortex.yml");
+    let load = |key: &str, secs: u64| {
+        let (parents, leaf) = key.rsplit_once('.').expect("a nested key");
+        let mut yaml = String::new();
+        for (depth, parent) in parents.split('.').enumerate() {
+            yaml.push_str(&format!("{}{parent}:\n", "  ".repeat(depth)));
+        }
+        yaml.push_str(&format!("{}{leaf}: {secs}\n", "  ".repeat(key.matches('.').count())));
+        std::fs::write(&path, yaml).expect("write");
+        [Config::load(Some(&path)), Config::load_service_config(&path)]
+    };
+    for key in [
+        "daemon.poll-interval",
+        "daemon.cold-interval-secs",
+        "embed.cadence-secs",
+        "graph.graph-interval-secs",
+        "graph.fact-interval-secs",
+        "actions.association.interval-secs",
+        "topics.interval-secs",
+        "outdated.interval-secs",
+        "entities.discover-interval-secs",
+    ] {
+        for refused in load(key, 0) {
+            let message = format!("{:#}", refused.expect_err(key));
+            assert!(message.contains(&format!("{key} must be at least 1")), "{message}");
+        }
+        for loaded in load(key, 1) {
+            let intervals = loaded.expect(key).daemon_intervals();
+            assert!(intervals.contains(&(key, 1)), "{key}: {intervals:?}");
+        }
+    }
+}
+
+/// An interval added to the daemon without its key would skip the check above.
+#[test]
+fn every_interval_the_daemon_builds_is_checked() {
+    let built = include_str!("../daemon.rs").matches("tokio::time::interval(").count();
+    assert_eq!(built, Config::default().daemon_intervals().len());
+}

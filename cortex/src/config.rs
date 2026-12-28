@@ -1208,8 +1208,38 @@ impl Config {
             log::warn!("schema: overrides the enum-derived vocabulary; delete it unless you mean to");
         }
         let config: Self = serde_yaml::from_str(&content).context("failed to parse config file")?;
+        config.check_daemon_intervals()?;
         log::info!("loaded config: {}", path.as_ref().display());
         Ok(config)
+    }
+
+    /// The period of every `tokio::time::interval` the daemon builds, by config
+    /// path. The daemon builds each one whether or not its feature is enabled.
+    pub fn daemon_intervals(&self) -> [(&'static str, u64); 9] {
+        [
+            ("daemon.poll-interval", self.daemon.poll_interval),
+            ("daemon.cold-interval-secs", self.daemon.cold_interval_secs),
+            ("embed.cadence-secs", self.embed.cadence_secs),
+            ("graph.graph-interval-secs", self.graph.graph_interval_secs),
+            ("graph.fact-interval-secs", self.graph.fact_interval_secs),
+            (
+                "actions.association.interval-secs",
+                self.actions.association.interval_secs,
+            ),
+            ("topics.interval-secs", self.topics.interval_secs),
+            ("outdated.interval-secs", self.outdated.interval_secs),
+            ("entities.discover-interval-secs", self.entities.discover_interval_secs),
+        ]
+    }
+
+    /// Tokio panics on a zero period, which would take the whole daemon down.
+    fn check_daemon_intervals(&self) -> Result<()> {
+        for (key, secs) in self.daemon_intervals() {
+            if secs == 0 {
+                eyre::bail!("{key} must be at least 1 second");
+            }
+        }
+        Ok(())
     }
 
     /// The per-call timeouts a stop can wait out, by config path, in the
