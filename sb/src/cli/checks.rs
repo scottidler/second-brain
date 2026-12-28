@@ -1087,10 +1087,43 @@ fn inbox_stale_finding(db: &vault::search::SearchIndex) -> Finding {
     }
 }
 
-/// Filenames tolerated directly inside the oracle data dir. Anything else
+/// Filenames tolerated directly inside the oracle data dir: the index and the
+/// serve log, each with its WAL sidecars, and the eval cache. Anything else
 /// there (a hand-copied backup, a stray `.db-journal`, etc.) is dead weight
 /// riding along in the same directory `SearchIndex::open` manages.
-const ORACLE_DIR_ALLOWED_FILES: &[&str] = &["oracle.db", "oracle.db-wal", "oracle.db-shm", "eval-cache.db"];
+fn oracle_dir_allowed_files() -> Vec<String> {
+    let name = |path: std::path::PathBuf| {
+        let name = path.file_name().expect("a path helper names a file");
+        name.to_string_lossy().into_owned()
+    };
+    let mut allowed = vec![name(vault::paths::oracle_eval_cache_path())];
+    for db in [vault::paths::oracle_db_path(), vault::paths::oracle_serve_log_path()] {
+        let db = name(db);
+        allowed.extend([format!("{db}-wal"), format!("{db}-shm"), db]);
+    }
+    allowed
+}
+
+/// One warning per file in `dir` that oracle did not put there.
+fn stray_oracle_file_findings(dir: &Path) -> Vec<Finding> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let allowed = oracle_dir_allowed_files();
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (!allowed.contains(&name)).then(|| {
+                Finding::warn(
+                    format!("stray backup in oracle dir: {name}"),
+                    format!("remove or relocate {}", entry.path().display()),
+                )
+            })
+        })
+        .collect()
+}
 
 /// Disk-footprint section for sb's own data directories. Info-only unless a
 /// size crosses a threshold - this is a "where did my disk go" signal, not a
@@ -1155,20 +1188,8 @@ fn data_dir_findings() -> Vec<Finding> {
         vault::rss::human_bytes(oracle_bytes)
     )));
 
-    if let Some(dir) = &oracle_dir
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
-            if is_file && !ORACLE_DIR_ALLOWED_FILES.contains(&name.as_ref()) {
-                findings.push(Finding::warn(
-                    format!("stray backup in oracle dir: {name}"),
-                    format!("remove or relocate {}", entry.path().display()),
-                ));
-            }
-        }
+    if let Some(dir) = &oracle_dir {
+        findings.extend(stray_oracle_file_findings(dir));
     }
 
     // The pre-R1 data dir. Present means the operator move has not run yet;

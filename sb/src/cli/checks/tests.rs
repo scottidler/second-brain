@@ -342,3 +342,38 @@ fn cortex_drift_uses_the_vault_the_unit_was_installed_with() {
         "a changed unit still drifts"
     );
 }
+
+#[test]
+fn oracles_own_files_are_no_strays_and_anything_else_is() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let touch = |name: &str| std::fs::write(dir.path().join(name), "").expect("write");
+    for name in [
+        "oracle.db",
+        "oracle.db-wal",
+        "oracle.db-shm",
+        "eval-cache.db",
+        "serve-log.db",
+        "serve-log.db-wal",
+        "serve-log.db-shm",
+    ] {
+        touch(name);
+    }
+    let own: Vec<String> = stray_oracle_file_findings(dir.path())
+        .into_iter()
+        .map(|f| f.message)
+        .collect();
+    assert!(own.is_empty(), "{own:?}");
+
+    let strays = ["eval-cache-2026-01-01.db", "oracle.db.bak", "serve-log.db-journal"];
+    for name in strays {
+        touch(name);
+    }
+    let mut warned = stray_oracle_file_findings(dir.path());
+    warned.sort_by(|a, b| a.message.cmp(&b.message));
+    let messages: Vec<&str> = warned.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        strays.map(|name| format!("stray backup in oracle dir: {name}"))
+    );
+    assert!(warned.iter().all(|f| f.severity == Severity::Warn));
+}
