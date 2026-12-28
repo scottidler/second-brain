@@ -913,3 +913,125 @@ configured             confirm   0.8657  0.8657  +0.0000  [+0.0000, +0.0000]   8
   {"break": "--clear is dropped at the CLI", "file": "sb/src/cli/cortex.rs", "old": "Self { clear: a.clear }", "new": "Self {\n            clear: a.clear && a.format.is_some(),\n        }", "run": "cargo test -p sb --lib cli::cortex", "tests": ["cli::cortex::tests::outdated_scans_by_default_and_clears_on_request"]}
 ]
 ```
+
+## Phase 10: Second-pathway baseline
+
+**Protocol**, written before the first LLM call on session text:
+- **Window:** 2026-11-27 00:00 to 2026-12-27 00:00 PST, 30 whole days, by the message timestamp.
+- **Source:** `clyde session export --include-archived`, scope version 5, exported 2026-12-27 21:16 PST. The scope is read from that metadata first. Only the exact string `personal` passes. Work, missing, null, unknown, misspelled and non-string scopes are skipped and counted, and their transcripts are never opened.
+- **Second drop, stricter than the miner:** a message whose working directory is missing or under the work org is dropped even in a personal session.
+- **Operator message:** a row of an interactive session (`entrypoint: cli`) whose origin is `human` and whose source is typed or queued, plus messages queued while the agent worked and the typed arguments of a slash command.
+  - Excluded rows: tool results, hook and system rows, compact summaries, task notifications, messages from other agents or sessions, SDK and scheduled runs, and accepted suggestions.
+  - Subagent transcripts are not opened.
+  - Removed inside a message: marked pasted blocks, inline pastes named in the prompt history, fenced code, quoted lines, image markers, system reminders. A message with nothing left is dropped. A message is cut at 4,000 characters.
+  - A copy in a forked session counts once.
+- **Correction event:** an operator message that the judge labels `correction`: it tells the agent that something it did, said, proposed, assumed or left out was wrong, unwanted, or against an instruction or preference. New tasks, changes of mind that fault nothing, answers, choices, approvals and plain questions are `none`. The judge also sees the last 1,500 characters of the agent's text before it, as context.
+- **Rule corpus:** the 34 committed files at `scottidler/claude` commit `97882911`: the two global instruction files, the repos root `CLAUDE.md`, and every `.md` in `rules/`, `routed/` and `refs/`. 171,290 characters. Uncommitted edits, per-repo `CLAUDE.md` files, hooks, skills and memory are not in it.
+- **Labels:** `covered`: a rule already states or plainly implies the asked behavior, and the judge must name the file. Sharing a topic is not enough. `novel`: no rule does, split into `general` (would apply in other sessions) and `one-off` (one fact, file, design or defect of the task).
+- **Recurrence:** a rule written after a correction was not there to be ignored. Each covered event whose named file changed since the window opened is judged again against the corpus at `0bbc0f84`, the last commit before the window (35 files). Covered there is a recurrence of a correction that already had its rule. If the named file is unchanged, the first label stands.
+- **Replies:** one line, matched exactly. Prose, two labels or an unknown file name is invalid. At most 3 tries, the first valid reply is kept. An event with no valid reply is missing: it is left out of the share, and the share is also given with every missing event counted each way.
+- **Stability:** seed 20261227. Detection asked again on 100 random messages and on 100 random corrections, coverage on 100 random answered events.
+- **CI:** 95% on the covered share, bootstrap over sessions (10,000 resamples), with the Wilson interval beside it.
+- **Judge:** `claude-sonnet-5` through fabric, 4 at once. The tool stops at 5,000 calls.
+- **Count before spending:** 1,096 messages. At most 1,096 detections, 200 repeats, one coverage call per correction, 100 repeats and one recurrence call per covered event. If a third are corrections, about 2,100 calls.
+
+**Gate proof**, on made-up transcripts, before the first LLM call:
+- Ten invented sessions: `personal`, `work`, no scope, null, empty, `Personal`, `personal` with a trailing space, a number, a list, and `shared`. One message came out and one transcript was opened, both of the `personal` session.
+- With the scope check deleted, the same test fails because the other sessions' text comes out.
+- A second fixture proves the row rules: tool results, hook rows, SDK runs, peer messages, task notifications, accepted suggestions, torn lines, work or missing directories and lone pastes give no message.
+- Pattern check on 8 invented messages and 4 invented corrections: 12 calls, every reply valid and as expected.
+
+**Sessions**
+
+| | count |
+|---|---|
+| scanned | 13,242 |
+| personal | 9,326 |
+| skipped: work scope | 3,916 |
+| skipped: missing or unknown scope | 0 |
+| personal, last changed before the window | 3,452 |
+| personal, transcript read | 5,874 |
+| personal, no transcript on this host | 0 |
+| personal, with at least one operator message in the window | 197 |
+
+- Most of the 5,874 are SDK runs with no operator in them.
+- All 197 were still `personal` in a fresh export after the last call.
+
+**Messages**: 1,352 operator rows in the window.
+- 194 dropped for a work or missing directory, 55 with nothing typed left, 7 fork copies. **1,096 kept**, none over the 4,000-character cut.
+- Not operator rows, by first matching reason: 13,598 from non-interactive runs, 8,893 tool results, 2,778 meta, 917 from another origin, 106 accepted suggestions.
+
+**Result**
+
+| measure | count | share | Wilson 95% | 95% CI, bootstrap over sessions |
+|---|---|---|---|---|
+| messages that are corrections | 258 of 1,096 | 23.5% | 21.1 to 26.1 | 19.7 to 27.3 |
+| **corrections covered by an existing rule** | **35 of 257** | **13.6%** | 10.0 to 18.4 | **8.9 to 19.1** |
+| recurrence: covered by a rule older than the window | 30 of 257 | 11.7% | 8.3 to 16.2 | 7.1 to 17.0 |
+| covered, one-off corrections left out | 35 of 97 | 36.1% | 27.2 to 46.0 | 24.8 to 48.1 |
+
+- The 258 corrections sit in 89 sessions. Detection has no missing label. Coverage has one missing: the covered share is 13.6% with it counted novel and 14.0% with it counted covered.
+- The 222 novel ones: 160 one-off, 62 general. The 62 are the pool a rule miner would draw from in 30 days.
+- The 35 covered ones name 10 of the 34 files: 19 in `rules/`, 11 in the global instruction files, 4 in `refs/`, 1 in `routed/`. The top file has 11.
+- Recurrence: 10 of the 35 name a file unchanged since the window opened. The other 25 were judged again on the older corpus: 20 covered, 5 novel. Those 5 may be rules added inside the window or judge noise.
+
+**Stability**, the same prompt asked again:
+
+| label | n | agreement | Wilson 95% | Cohen's kappa | positive agreement |
+|---|---|---|---|---|---|
+| correction or not, random messages | 100 | 96% | 90.2 to 98.4 | 0.880 | 0.905 |
+| correction or not, messages first labeled a correction | 100 | 94% | 87.5 to 97.2 | not defined | not defined |
+| covered or novel | 100 | 98% | 93.0 to 99.4 | 0.905 | 0.917 |
+| covered, general or one-off | 100 | 94% | 87.5 to 97.2 | 0.886 | |
+
+- **No human checked any label.** Agreement is one model with itself. It shows the labels are stable, not that they are right. The CIs hold sampling error only, not judge error.
+- The covered label is rare: only 12 of the 100 repeated events have it, so its agreement rests on few events.
+
+**What the share does and does not say**
+- It scores rules that failed. A rule that worked leaves no correction, so a low covered share is not a compliance rate.
+- Work sessions are outside it (the author's limit), so rules that matter mostly at work are under-counted.
+- Per-repo `CLAUDE.md` files, hooks and skills are not in the corpus. A correction covered only there reads as novel.
+- `covered` has no exposure check. The judge does not know if the file was loaded in that session.
+- A paste the client did not mark counts as typed text.
+
+**Calls**: 1,697 judge calls in all, against the 5,000 cap: 12 for the pattern check, 1,096 detection, 200 detection repeats, 263 coverage, 101 coverage repeats, 25 recurrence. Seven replies were invalid (6 coverage, 1 repeat) and no call failed. An earlier try of the pattern check, on invented text only, made 36 fabric runs that never reached a vendor because the shell had no key under fabric's name.
+
+**Live state**: the tool, its replies and the extracted text are in the session scratchpad (`phase10/`), uncommitted. `git -C ~/repos/scottidler/claude status --short` is identical before and after (6 entries, all there before this phase), and its HEAD is still `97882911`. The phase only ran `status`, `log`, `diff`, `ls-tree`, `ls-files`, `rev-list`, `rev-parse`, `remote` and `show` there.
+
+**Requirements for the rule-mining planning doc**
+1. **Unit of proposal.** How many separate corrections, in how many sessions, make one candidate rule. 160 of 257 corrections are one-off, so a single correction must not become a rule.
+2. **Failed rule or missing rule.** A covered correction needs a different action from a novel one: load the rule sooner, reword it, or turn it into a hook. The doc must say which, and must not propose a second copy of the rule.
+3. **Exposure.** Record which rule files were in context at the correction. Without it, "rule ignored" and "rule never loaded" look the same.
+4. **Rule age.** Compare each correction with the rules as committed at its own time, not with today's.
+5. **Self-referential drift.** State how a mined rule stays a hypothesis: what later sessions must show, over what window, and what retires it.
+6. **Success metric.** Name the measure a new rule must move, with its sample size. At 30 recurrences in 30 days, one rule's effect is too small to see in one window, so the doc needs a longer window or a pooled measure.
+7. **Label truth.** Decide what checks the judge, given no manual note review: a second model, invented controls with known answers, or a small set the author labels once.
+8. **Scope.** Say if work sessions stay out, and what a rule set built from personal sessions alone may claim.
+9. **Corpus.** Say if per-repo `CLAUDE.md` files, hooks, skills, `VOICE.md` and `IDENTITY.md` count as existing rules.
+10. **Sink and approval.** Where a proposed edit lands, who approves it, and how it stays out of a public repo when it quotes a private session.
+11. **Operator text.** Keep this phase's row rules, or say why not. 106 accepted suggestions were left out: decide if they are the operator's voice.
+12. **Cadence and cost.** 30 days took 1,384 first-pass calls (1,096 detection, 263 coverage, 25 recurrence). State the run interval, the call cap, and what a rerun reuses.
+
+### Design decisions
+- The tool copies the miner's gate as `scope == "personal"` on the export metadata, tested before any transcript path is used. The session list was cut to ids, scopes, dates and paths first, so no title or first prompt reached the tool.
+- Detection and coverage are separate calls, one event each. A batch would let one event's label sway the next.
+- The judge must name the covering file and the name is checked against the list, so a covered label can be traced and re-judged.
+- Repeats are drawn at random with a fixed seed. The second detection sample holds corrections only, because a random one has few.
+
+### Deviations
+- Novel is split into general and one-off. The spec asks for covered or novel, and that share is unchanged by the split.
+- The recurrence row is extra. The spec calls the covered share a recurrence rate, but a rule can be younger than the correction it covers.
+- Messages typed in a work directory are dropped even in a personal session. That is stricter than the miner: 194 messages.
+- The Anthropic key reaches fabric as in the repo's own judge: the variable `oracle.yml` names, set for the tool's process only.
+
+### Tradeoffs
+- 30 days vs a longer window: enough for a CI of about 10 points, and the rule files changed little inside it. It says nothing about earlier months.
+- The whole corpus in every coverage prompt vs a search for the closest rules: more tokens, but a search miss would read as novel.
+- Wilson vs session bootstrap: corrections cluster in sessions, so the bootstrap is the one to quote.
+
+### Open questions
+- None that block Phase 11. The rule-mining doc is the operator's to open with `/plan:create`.
+
+### Tests proven to fail
+
+None. This phase changes documentation only.
