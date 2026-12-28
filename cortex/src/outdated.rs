@@ -10,11 +10,15 @@
 //! every answer is `outdated`: a failed or unreadable reply is no label, the
 //! note stays unflagged, and the next scan asks again.
 //!
+//! The flags never come from this scan's own replies. Another scan can store
+//! an answer first, and the first answer stays, so the last step reads the
+//! pairs and the stored labels again and swaps the flags in one transaction.
+//!
 //! The scan takes no embed lock. It writes only its own two tables, each write
 //! is one short transaction, and holding the lock across judge calls would keep
 //! the embed tick waiting for minutes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -97,7 +101,7 @@ pub struct OutdatedReport {
 pub fn run(config: &Config, opts: &OutdatedOpts, stop: &StopHandle) -> Result<OutdatedReport> {
     let db_path = config.oracle_db_path();
     log::debug!("cortex::outdated::run: clear={} db={}", opts.clear, db_path.display());
-    let mut index = SearchIndex::open(&db_path)
+    let index = SearchIndex::open(&db_path)
         .wrap_err_with(|| format!("failed to open search index at {}", db_path.display()))?;
     if opts.clear {
         let cleared = index.clear_note_outdated()?;
@@ -111,7 +115,7 @@ pub fn run(config: &Config, opts: &OutdatedOpts, stop: &StopHandle) -> Result<Ou
         fabric: &config.fabric,
         timeout_secs: config.outdated.timeout_secs,
     };
-    scan(&mut index, &config.outdated, &judge, &pattern_version()?, stop)
+    scan(&index, &config.outdated, &judge, &pattern_version()?, stop)
 }
 
 /// The daemon's tick: one scan, or `None` while `outdated.enabled` is false.
@@ -145,6 +149,10 @@ fn note_text(note: &OutdatedNote) -> String {
     text.chars().take(NOTE_MAX_CHARS).collect()
 }
 
+fn pair_texts(pair: &OutdatedPair) -> Texts {
+    (note_text(&pair.older), note_text(&pair.newer))
+}
+
 /// The identity of an ordered pair of texts: swapping them is another pair.
 fn pair_hash(older: &str, newer: &str) -> String {
     let (older, newer) = (sha256_hex(older.as_bytes()), sha256_hex(newer.as_bytes()));
@@ -160,7 +168,7 @@ type Asked<'a> = (&'a str, &'a str);
 /// One scan over `index`. `judge` answers only for a pair and model with no
 /// stored label under `version`.
 fn scan(
-    index: &mut SearchIndex,
+    index: &SearchIndex,
     cfg: &OutdatedConfig,
     judge: &dyn OutdatedJudge,
     version: &str,
@@ -177,46 +185,36 @@ fn scan(
     }
 
     let pairs = index.outdated_pairs(cfg.min_weight)?;
-    let mut texts: BTreeMap<String, Texts> = BTreeMap::new();
-    let hashed: Vec<(String, OutdatedPair)> = pairs
-        .into_iter()
+    let texts: BTreeMap<String, Texts> = pairs
+        .iter()
         .map(|pair| {
-            let (older, newer) = (note_text(&pair.older), note_text(&pair.newer));
-            let hash = pair_hash(&older, &newer);
-            texts.insert(hash.clone(), (older, newer));
-            (hash, pair)
+            let (older, newer) = pair_texts(pair);
+            (pair_hash(&older, &newer), (older, newer))
         })
         .collect();
 
-    let mut labels: HashMap<Asked, OutdatedLabel> = HashMap::new();
     let mut unasked: Vec<Asked> = Vec::new();
     for hash in texts.keys() {
         for model in &cfg.judge_models {
-            match index.outdated_label(key(hash, model, version))? {
-                Some(label) => {
-                    labels.insert((hash, model), label);
-                }
-                None => unasked.push((hash, model)),
+            if index.outdated_label(key(hash, model, version))?.is_none() {
+                unasked.push((hash, model));
             }
         }
     }
     log::info!(
         "cortex::outdated: {} candidate pair(s), {} judge call(s) to make",
-        hashed.len(),
+        pairs.len(),
         unasked.len()
     );
 
     let mut report = OutdatedReport {
-        pairs: hashed.len(),
+        pairs: pairs.len(),
         ..Default::default()
     };
     ask(&unasked, &texts, cfg.workers, judge, stop, |(hash, model), label| {
         report.judge_calls += 1;
         match label {
-            Ok(label) => {
-                index.put_outdated_label(key(hash, model, version), label, chrono::Utc::now().timestamp())?;
-                labels.insert((hash, model), label);
-            }
+            Ok(label) => index.put_outdated_label(key(hash, model, version), label, chrono::Utc::now().timestamp())?,
             Err(e) => {
                 report.judge_failures += 1;
                 log::warn!(
@@ -235,8 +233,10 @@ fn scan(
         return Ok(report);
     }
 
-    report.outdated = flagged(&hashed, &cfg.judge_models, &labels);
-    let written = index.replace_note_outdated(&report.outdated)?;
+    let written = index.publish_note_outdated(|index| {
+        report.outdated = flagged(index, cfg, version)?;
+        Ok(report.outdated.clone())
+    })?;
     log::info!(
         "cortex::outdated: {written} note(s) flagged, {} call(s), {} failed",
         report.judge_calls,
@@ -300,30 +300,27 @@ fn ask<'a>(
     })
 }
 
-/// The notes every model calls outdated, each with its latest replacement.
-/// `pairs` lists an older note's candidates by date, so the last one wins. A
-/// replacement that is itself outdated is still the answer: chains stay.
-fn flagged(
-    pairs: &[(String, OutdatedPair)],
-    models: &[String],
-    labels: &HashMap<Asked, OutdatedLabel>,
-) -> Vec<NoteOutdated> {
-    let latest: BTreeMap<&str, &str> = pairs
-        .iter()
-        .filter(|(hash, _)| {
-            models
-                .iter()
-                .all(|model| labels.get(&(hash.as_str(), model.as_str())) == Some(&OutdatedLabel::Outdated))
-        })
-        .map(|(_, pair)| (pair.older.path.as_str(), pair.newer.path.as_str()))
-        .collect();
-    latest
+/// The notes every model calls outdated by the labels stored now, each with its
+/// latest replacement. `outdated_pairs` lists an older note's candidates by
+/// date, so the last one wins. A replacement that is itself outdated is still
+/// the answer: chains stay.
+fn flagged(index: &SearchIndex, cfg: &OutdatedConfig, version: &str) -> Result<Vec<NoteOutdated>> {
+    let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    for pair in index.outdated_pairs(cfg.min_weight)? {
+        let (older, newer) = pair_texts(&pair);
+        let hash = pair_hash(&older, &newer);
+        let mut unanimous = true;
+        for model in &cfg.judge_models {
+            unanimous &= index.outdated_label(key(&hash, model, version))? == Some(OutdatedLabel::Outdated);
+        }
+        if unanimous {
+            latest.insert(pair.older.path, pair.newer.path);
+        }
+    }
+    Ok(latest
         .into_iter()
-        .map(|(path, outdated_by)| NoteOutdated {
-            path: path.to_string(),
-            outdated_by: outdated_by.to_string(),
-        })
-        .collect()
+        .map(|(path, outdated_by)| NoteOutdated { path, outdated_by })
+        .collect())
 }
 
 #[cfg(test)]

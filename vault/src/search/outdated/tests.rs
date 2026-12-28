@@ -176,3 +176,43 @@ fn clearing_drops_the_flags_and_keeps_the_judgments() {
     assert!(db.test_note_outdated().expect("read").is_empty());
     assert_eq!(db.outdated_label(key).expect("read"), Some(OutdatedLabel::Outdated));
 }
+
+/// Another connection can change neither the judgments nor the flags between
+/// the read the flags derive from and the swap that publishes them.
+#[test]
+fn no_other_connection_writes_between_the_derivation_and_the_swap() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("oracle.db");
+    let mut db = SearchIndex::open(&path).expect("open");
+    for (note, date) in [("a", "2026-01-01"), ("b", "2026-01-02")] {
+        db.insert_test_session(note, REPO, date, "a summary", "").expect("note");
+    }
+    db.replace_note_outdated(&[row("a", "b")]).expect("flags");
+    let other = SearchIndex::open(&path).expect("open");
+    other.conn.busy_timeout(std::time::Duration::ZERO).expect("no wait");
+    let key = JudgmentKey {
+        pair_hash: "h",
+        judge_model: "m",
+        pattern_version: "v1",
+    };
+
+    let written = db
+        .publish_note_outdated(|index| {
+            assert_eq!(index.outdated_label(key)?, None);
+            assert!(other.put_outdated_label(key, OutdatedLabel::Current, 1).is_err());
+            assert!(other.clear_note_outdated().is_err());
+            Ok(vec![row("a", "b")])
+        })
+        .expect("publish");
+    assert_eq!(written, 1);
+    assert_eq!(other.clear_note_outdated().expect("clear"), 1, "the lock is released");
+}
+
+#[test]
+fn a_derivation_that_fails_leaves_the_flags_alone() {
+    let mut db = index(&[("a", REPO, "2026-01-01"), ("b", REPO, "2026-01-02")], &[]);
+    db.replace_note_outdated(&[row("a", "b")]).expect("flags");
+    assert!(db.publish_note_outdated(|_| Err(eyre!("no labels"))).is_err());
+    assert_eq!(db.test_note_outdated().expect("read"), [row("a", "b")]);
+    assert_eq!(db.clear_note_outdated().expect("no transaction is left open"), 1);
+}

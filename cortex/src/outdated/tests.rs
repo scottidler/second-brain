@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use vault::search::Edge;
 
@@ -177,7 +179,7 @@ fn a_judgment_belongs_to_the_ordered_texts_and_the_pattern() {
     let mut db = index(&THREE[..2]);
     let judge = Scripted::default();
     scan_with(&mut db, &judge);
-    let report = scan(&mut db, &config(), &judge, "v2", &StopHandle::never()).expect("scan");
+    let report = scan(&db, &config(), &judge, "v2", &StopHandle::never()).expect("scan");
     assert_eq!(report.judge_calls, 2, "a new pattern version re-judges");
 }
 
@@ -231,7 +233,7 @@ fn a_model_list_that_would_flag_on_nothing_is_refused() {
         };
         let judge = Scripted::default();
         assert!(
-            scan(&mut db, &cfg, &judge, VERSION, &StopHandle::never()).is_err(),
+            scan(&db, &cfg, &judge, VERSION, &StopHandle::never()).is_err(),
             "{models:?}"
         );
         assert!(judge.take_calls().is_empty());
@@ -249,7 +251,7 @@ fn a_stopped_scan_keeps_its_labels_and_the_old_flags() {
         ..Scripted::default().replaced("a", "b")
     };
     let cfg = OutdatedConfig { workers: 1, ..config() };
-    let report = scan(&mut db, &cfg, &judge, VERSION, &stop).expect("scan");
+    let report = scan(&db, &cfg, &judge, VERSION, &stop).expect("scan");
     assert!(report.stopped);
     assert_eq!(judge.take_calls().len(), 1, "no call starts after a stop");
     assert_eq!(db.test_note_outdated().expect("rows"), [row("b", "c")]);
@@ -285,4 +287,99 @@ fn the_daemon_tick_does_nothing_while_the_scan_is_off() {
     let config = Config::default();
     assert_eq!(daemon_tick(&config, &StopHandle::never()).expect("tick"), None);
     assert!(!config.oracle_db_path().exists(), "the index was not opened");
+}
+
+/// The index of [`index`], in a file a second connection can open.
+fn file_index(path: &Path, notes: &[(&str, &str)]) -> SearchIndex {
+    let mut db = SearchIndex::open(path).expect("open");
+    for (note, date) in notes {
+        db.insert_test_session(note, REPO, date, note, "a claim").expect("note");
+    }
+    if let [(older, _), (newer, _)] = notes {
+        db.insert_edges(&[near(older, newer)]).expect("edges");
+    }
+    db
+}
+
+/// Always answers `outdated`, after `meanwhile` ran on its own connection.
+struct Racing<F: Fn(&SearchIndex, &str, &str) + Sync> {
+    path: std::path::PathBuf,
+    meanwhile: F,
+}
+
+impl<F: Fn(&SearchIndex, &str, &str) + Sync> OutdatedJudge for Racing<F> {
+    fn judge(&self, model: &str, older: &str, newer: &str) -> Result<OutdatedLabel> {
+        let other = SearchIndex::open(&self.path)?;
+        (self.meanwhile)(&other, model, &pair_hash(older, newer));
+        Ok(OutdatedLabel::Outdated)
+    }
+}
+
+fn race(db: &SearchIndex, path: &Path, meanwhile: impl Fn(&SearchIndex, &str, &str) + Sync) -> OutdatedReport {
+    let judge = Racing {
+        path: path.to_path_buf(),
+        meanwhile,
+    };
+    let cfg = OutdatedConfig { workers: 1, ..config() };
+    scan(db, &cfg, &judge, VERSION, &StopHandle::never()).expect("scan")
+}
+
+/// The other scan's answer was stored first, so it is the judgment, and the
+/// flags follow it rather than the reply this scan got.
+#[test]
+fn a_label_another_scan_stored_first_decides_the_flag() {
+    for (theirs, want) in [
+        (OutdatedLabel::Current, vec![]),
+        (OutdatedLabel::Outdated, vec![row("a", "b")]),
+    ] {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("oracle.db");
+        let db = file_index(&path, &THREE[..2]);
+        let report = race(&db, &path, |other, model, hash| {
+            if model == "judge-b" {
+                other
+                    .put_outdated_label(key(hash, model, VERSION), theirs, 1)
+                    .expect("put");
+            }
+        });
+        assert_eq!(report.judge_calls, 2);
+        assert_eq!(report.outdated, want, "{theirs:?}");
+        assert_eq!(db.test_note_outdated().expect("rows"), want, "{theirs:?}");
+    }
+}
+
+/// A later scan saw a newer replacement and published it. The earlier scan
+/// finishes last, and its older pair list does not undo that.
+#[test]
+fn a_scan_that_finishes_last_keeps_what_a_later_scan_judged() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("oracle.db");
+    let db = file_index(&path, &THREE[..2]);
+    let report = race(&db, &path, |_, model, _| {
+        if model == "judge-a" {
+            let mut later = SearchIndex::open(&path).expect("open");
+            later
+                .insert_test_session("c", REPO, "2026-01-03", "c", "a claim")
+                .expect("note");
+            later.insert_edges(&[near("a", "c")]).expect("edges");
+            let judge = Scripted::default().replaced("a", "b").replaced("a", "c");
+            assert_eq!(scan_with(&mut later, &judge).outdated, [row("a", "c")]);
+        }
+    });
+    assert_eq!(report.outdated, [row("a", "c")]);
+    assert_eq!(db.test_note_outdated().expect("rows"), [row("a", "c")]);
+}
+
+/// A clear drops the flags and keeps the judgments, so a scan that finishes
+/// after it publishes exactly what the stored judgments say.
+#[test]
+fn a_clear_during_a_scan_lands_before_the_swap() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("oracle.db");
+    let mut db = file_index(&path, &THREE[..2]);
+    db.replace_note_outdated(&[row("b", "a")]).expect("flags");
+    race(&db, &path, |other, _, _| {
+        other.clear_note_outdated().expect("clear");
+    });
+    assert_eq!(db.test_note_outdated().expect("rows"), [row("a", "b")]);
 }

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use eyre::{Result, eyre};
-use rusqlite::{TransactionBehavior, params, params_from_iter};
+use rusqlite::{Transaction, TransactionBehavior, params, params_from_iter};
 
 use super::SearchIndex;
 use super::filter::TOMBSTONE_PATHS;
@@ -176,14 +176,18 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Swap the whole `note_outdated` table for `rows` in one transaction. A
-    /// row whose note or replacement left the index since the scan began is
-    /// skipped. Returns the rows written.
-    pub fn replace_note_outdated(&mut self, rows: &[NoteOutdated]) -> Result<usize> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    /// Swap the whole `note_outdated` table for what `derive` returns, in one
+    /// transaction. It holds the write lock from before `derive` reads until
+    /// the swap commits, so another connection's label, scan or clear lands
+    /// wholly before or wholly after. `derive` must not open a transaction. A
+    /// row whose note or replacement is not in the index is skipped. Returns
+    /// the rows written.
+    pub fn publish_note_outdated(&self, derive: impl FnOnce(&Self) -> Result<Vec<NoteOutdated>>) -> Result<usize> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let rows = derive(self)?;
         tx.execute("DELETE FROM note_outdated", [])?;
         let mut written = 0;
-        for row in rows {
+        for row in &rows {
             written += tx.execute(
                 "INSERT INTO note_outdated (path, outdated_by)
                  SELECT o.path, n.path FROM notes o JOIN notes n ON n.path = ?2 WHERE o.path = ?1",
@@ -191,7 +195,17 @@ impl SearchIndex {
             )?;
         }
         tx.commit()?;
+        log::debug!(
+            "search::publish_note_outdated: derived={} written={written}",
+            rows.len()
+        );
         Ok(written)
+    }
+
+    /// Swap the flags for fixed `rows`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn replace_note_outdated(&mut self, rows: &[NoteOutdated]) -> Result<usize> {
+        self.publish_note_outdated(|_| Ok(rows.to_vec()))
     }
 
     /// Drop every `note_outdated` row and keep the judgments. Returns the rows
