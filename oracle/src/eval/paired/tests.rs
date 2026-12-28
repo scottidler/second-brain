@@ -161,6 +161,7 @@ fn render_names_every_column_and_the_gate() {
         rows: vec![row],
         strata: Vec::new(),
         gain_shares: Vec::new(),
+        chunk_aware: None,
     };
     let out = report.render();
     for col in [
@@ -192,6 +193,7 @@ fn render_warns_when_arm_b_rerank_did_not_run() {
         rows: Vec::new(),
         strata: Vec::new(),
         gain_shares: Vec::new(),
+        chunk_aware: None,
     };
     let out = report.render();
     assert!(out.contains("arm B NOT RUN 1/2"), "{out}");
@@ -230,6 +232,7 @@ fn render_appends_the_per_type_tables() {
         rows: vec![all.clone()],
         strata: Vec::new(),
         gain_shares: Vec::new(),
+        chunk_aware: None,
     };
     let before = report.render();
     report.strata.push(StratumRow {

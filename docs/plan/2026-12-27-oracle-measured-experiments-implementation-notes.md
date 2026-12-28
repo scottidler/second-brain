@@ -625,3 +625,142 @@ Both arms ran on copies of the Phase 5 snapshot (sha256 `262f0531...171d0d`), 34
   {"break": "a type list leaves its own types out", "file": "vault/src/search/filter.rs", "old": " AND {column} IN ({list})", "new": " AND {column} NOT IN ({list})", "run": "cargo test -p vault --features search --lib search::", "tests": ["search::filter::tests::and_in_matches_any_value_and_an_empty_list_is_no_filter", "search::tests::filters::search_types_takes_any_of_the_types_and_an_empty_list_is_every_type"]}
 ]
 ```
+
+## Phase 8: Chunk-aware metric and matched-chunk rerank
+
+### Arm and rule, written before any run
+- One arm: today's defaults (`rerank.text: summary`) against `rerank.text: matched`. No sweep. The tune rows are reported but pick nothing.
+- **Primary**: chunk-aware nDCG@10, all-query confirm row of `configured`. `ship` iff the 95% CI lower bound is above 0 and arm B's p95 is within 1500 ms.
+- **Guard**: summary-and-claims nDCG@10, all-query confirm row of `configured`. Its 95% CI lower bound must be above -0.02.
+- Both rows come from one `--metric chunk-aware` run, so from one retrieval. A failed primary or a failed guard is `hold`.
+- Stratum rows are reported and decide nothing.
+- Spend gate: the new judge calls are counted before any chunk is judged. Above 25,000 the run does not start.
+- **Windows with no grade**, added after three failed runs and before any delta, CI or p95 was seen: a window gets at most 3 tries, and the first reply `parse_score` accepts is its grade. If windows still have none, the arm is scored twice on scratch cache copies, once with those windows at 0 and once at 3. The verdict is `ship` only if both runs say `ship`, otherwise `hold`, and both are reported. The harness itself still fails on a missing grade.
+
+### Design decisions
+- The chunk-aware table covers `configured` only and follows the ndcg tables, which do not change: `oracle/src/eval.rs:chunk_aware`. No decision reads the legacy targets on it, and grading their pools costs judge calls.
+- A pair at grade 3 buys no more windows, because none can raise its maximum: `oracle/src/eval/chunk.rs:raise`.
+- Windows are cached under a `chunks:` prefix, so they cannot share a key with a note text.
+- Windows are judged on 16 threads. Each grade is cached as it arrives, so a rerun asks only for what is missing.
+- `search_vector` breaks an exact distance tie by kind, then by the lower chunk index, so the winning row is deterministic.
+- With several query variants, the closest row over all of them is the note's winner: `oracle/src/server/pipeline.rs:chunk_winners`.
+- A chunk row replaced between the vector scan and the text read is a WARN, and that note is scored on its summary.
+
+### Deviations
+- **`parse_score` is strict now** (`oracle/src/eval/judge.rs`). It took the first integer anywhere in a reply and clamped it to 3, so prose with a year in it became grade 3. It now takes only a line that is one integer from 0 to 3, and two such lines that disagree are an error. Two tests that pinned the old behavior are inverted: `parse_score_reads_first_integer_amid_prose` and `parse_score_clamps_out_of_range`.
+- **The scratch retry wrapper was wrong for two runs.** It took only a bare digit, while `parse_score` also takes a digit on its own line after a comment. Of 167 windows it retried in the last of them, at least 141 had already returned a usable grade. Every window of the affected notes was then deleted and judged again through a wrapper that lets `parse_score` decide.
+- `--metric chunk-aware` is refused without an arm B, as `--latency-budget-ms` is.
+
+### Tradeoffs
+- Chunks packed into 8,000-character windows vs one call per chunk: far fewer calls, but a window is judged as a whole.
+- Re-judging whole notes vs only the bad windows: more calls, but no window is picked by its grade.
+
+### Open questions
+- The two metrics disagree on this arm. Matched-chunk text ranks notes whose transcript answers the query higher, and notes whose summary answers it lower. The primary misses by 0.0002 on confirm and the guard fails clearly. A variant that scores both texts was not measured.
+
+### Verdict
+
+**`hold`**, in both bound runs. The default stays `summary`, and Phase 9's arm A is still today's defaults.
+
+| row | fill | nDCG A | nDCG B | delta | 95% CI | n | p95 A | p95 B | result |
+|---|---|---|---|---|---|---|---|---|---|
+| **chunk-aware confirm** (primary) | 0 | 0.7802 | 0.8056 | +0.0254 | [-0.0002, +0.0504] | 136 | 818.1 | 838.8 | **hold** |
+| **chunk-aware confirm** (primary) | 3 | 0.7802 | 0.8056 | +0.0254 | [-0.0002, +0.0504] | 136 | 781.6 | 833.4 | **hold** |
+| ndcg confirm (guard) | either | 0.8003 | 0.7820 | -0.0183 | [-0.0453, +0.0085] | 133 | as above | as above | **guard fails** |
+| chunk-aware tune | 0 | 0.7621 | 0.7777 | +0.0156 | [-0.0089, +0.0405] | 174 | 820.7 | 849.4 | |
+| chunk-aware tune | 3 | 0.7551 | 0.7761 | +0.0210 | [-0.0062, +0.0488] | 175 | 810.5 | 848.4 | |
+| ndcg tune | either | 0.8099 | 0.7662 | -0.0437 | [-0.0688, -0.0185] | 159 | as above | as above | |
+
+- The primary CI lower bound is not above 0. The guard's is -0.0453, under the -0.02 margin. The guard reads no chunk window, so the missing grades cannot change it.
+- On tune the arm is worse on note-text nDCG, with the whole CI under 0.
+- p95 is within 1500 ms and did not decide the verdict.
+- Three strata read `ship` on the chunk-aware confirm rows below. They decide nothing in this phase, and none of them is positive with a CI above 0 on tune.
+- The confirm split decides five verdicts in this doc, so the chance of one false `ship` is higher than for one test.
+
+### Evidence
+
+Both bound runs used copies of the Phase 5 snapshot (sha256 `262f0531...171d0d`), 342 queries, `latency-budget-ms: 60000` in both arms, `--latency-budget-ms 1500`, one at a time. Judge pin read right before every run: `Model: claude-sonnet-5`. Each exited 0 with 0 unjudged and 0 WARN or ERROR lines. `configured rerank: arm A ran 342/342, arm B ran 342/342`. `judgments: 8315 total, 0 from truncated bodies`. `4456 pooled pairs, 2863 graded on their chunks, 717 raised by them` (720 at fill 3).
+
+Fill 0, ndcg rows, then chunk-aware rows:
+
+```
+target                 split     nDCG A  nDCG B    delta              95% CI    n          MDD     p95 A     p95 B   verdict
+configured             tune      0.8099  0.7662  -0.0437  [-0.0688, -0.0185]  159       0.0359     820.7     849.4   hold
+configured             confirm   0.8003  0.7820  -0.0183  [-0.0453, +0.0085]  133       0.0385     818.1     838.8   hold
+configured             tune      0.8492  0.7915  -0.0577  [-0.0952, -0.0222]   49       0.0519     787.6     832.3   hold   stratum article
+configured             confirm   0.8274  0.8150  -0.0123  [-0.0471, +0.0197]   55       0.0485     783.1     843.8   hold   stratum article
+configured             tune      0.8781  0.8351  -0.0430  [-0.0839, -0.0083]   40       0.0555     793.6     824.9   hold   stratum session
+configured             confirm   0.8223  0.8076  -0.0147  [-0.0462, +0.0163]   41       0.0447     838.3     832.3   hold   stratum session
+configured             tune      0.8538  0.8143  -0.0395  [-0.0665, -0.0134]   94       0.0384     797.3     850.8   hold   stratum youtube
+configured             confirm   0.8119  0.8108  -0.0012  [-0.0351, +0.0346]   87       0.0495     783.1     838.8   hold   stratum youtube
+
+configured             tune      0.7621  0.7777  +0.0156  [-0.0089, +0.0405]  174       0.0359     820.7     849.4   hold
+configured             confirm   0.7802  0.8056  +0.0254  [-0.0002, +0.0504]  136       0.0361     818.1     838.8   hold
+configured             tune      0.8406  0.8374  -0.0032  [-0.0411, +0.0344]   49       0.0539     787.6     832.3   hold   stratum article
+configured             confirm   0.8220  0.8574  +0.0355  [+0.0013, +0.0684]   55       0.0484     783.1     843.8   ship   stratum article
+configured             tune      0.8426  0.8397  -0.0029  [-0.0379, +0.0299]   40       0.0495     793.6     824.9   hold   stratum session
+configured             confirm   0.7897  0.8464  +0.0568  [+0.0163, +0.0989]   41       0.0598     838.3     832.3   ship   stratum session
+configured             tune      0.8467  0.8565  +0.0098  [-0.0160, +0.0359]   94       0.0376     797.3     850.8   hold   stratum youtube
+configured             confirm   0.8013  0.8430  +0.0417  [+0.0147, +0.0713]   87       0.0405     783.1     838.8   ship   stratum youtube
+```
+
+Fill 3, chunk-aware rows. Its ndcg rows are the same as above but for latency:
+
+```
+target                 split     nDCG A  nDCG B    delta              95% CI    n          MDD     p95 A     p95 B   verdict
+configured             tune      0.7551  0.7761  +0.0210  [-0.0062, +0.0488]  175       0.0394     810.5     848.4   hold
+configured             confirm   0.7802  0.8056  +0.0254  [-0.0002, +0.0504]  136       0.0361     781.6     833.4   hold
+configured             tune      0.8406  0.8374  -0.0032  [-0.0411, +0.0344]   49       0.0539     761.9     826.9   hold   stratum article
+configured             confirm   0.8220  0.8574  +0.0355  [+0.0013, +0.0684]   55       0.0484     781.6     820.6   ship   stratum article
+configured             tune      0.8426  0.8397  -0.0029  [-0.0379, +0.0299]   40       0.0495     794.2     825.1   hold   stratum session
+configured             confirm   0.7897  0.8464  +0.0568  [+0.0163, +0.0989]   41       0.0598     754.4     827.8   ship   stratum session
+configured             tune      0.8467  0.8565  +0.0098  [-0.0160, +0.0359]   94       0.0376     837.0     865.0   hold   stratum youtube
+configured             confirm   0.8013  0.8430  +0.0417  [+0.0147, +0.0713]   87       0.0405     770.0     832.1   ship   stratum youtube
+```
+
+**Load.** Another job on the host compiled during both runs. One-minute load average (64 cores), min / median / max: 6.4 / 12.2 / 19.2 at fill 0, and 6.1 / 9.9 / 38.0 at fill 3. The fill 3 run hit the 10-minute limit on waiting for a quiet host. Both arms of a run share its load.
+
+### Judge calls
+- **Counted before spending**: 503 note texts plus at most 20,588 windows, 21,091 in all.
+- **Spent**: 24,252 fabric calls, retries included, against the stop at 25,000. That is 24,052 for the arm (18,609, 631, 2,897 and 1,915 over four runs) and 200 for the sample below. The bound runs made none.
+- The first run failed closed on windows with no grade. Two groups were then deleted and judged again, chosen before any result was seen: the 154 windows at grade 3, and all windows of the nine notes that had returned a malformed reply.
+- **Last judging run**: 1,872 windows, at most 3 tries each. 1,841 were graded on the first try, 19 on the second, 4 on the third, and **8 got no grade**. Those 8 are the ones filled with 0 and then 3, in scratch cache copies only.
+- **Left as is**: windows at grades 0 to 2 from the first run, outside those nine notes, were read by the old parser. Windows judged in the second run outside them went through the faulty wrapper.
+- Default-judge rows went from 17,153 to 36,120: 503 note texts and 18,464 windows. The cache for Phase 9 is `phase8/eval-cache-final.db` in the session scratchpad. It holds true grades only.
+
+### Caveat on the verdicts of Phases 0 to 7
+- Their grades were read by the old parser. To size the risk, 200 note-text pairs cached at grade 3 were asked again, picked with a fixed seed. **The old parser would have misread 0 of the 200 raw replies**: every one was a bare digit. For a rate, that puts the upper 95% bound near 1.5%.
+- The sample covers pairs whose query is still in the set and whose note text is unchanged. 184 pairs whose text had changed were skipped.
+- Chunk windows are different: of 1,915 replies in the last judging run, the old parser would have misread 33. Those windows come from the nine notes that provoke prose, so the rate is not typical.
+- Those phases were not run again.
+
+**Live state**: no live index, config, vault file or daemon was changed. The query set's sha256 is the same before and after.
+
+### Tests proven to fail
+
+```bite
+[
+  {"break": "the last scanned row names the winner", "file": "vault/src/search/vector.rs", "old": "if row < *b {", "new": "if row.0 <= b.0 {", "run": "cargo test -p vault --features vec --lib search::vector::tests", "tests": ["search::vector::tests::search_vector_names_the_row_that_won"]},
+  {"break": "a row read ignores the chunk index", "file": "vault/src/search/vector.rs", "old": "AND chunk_index = ?3 AND model_version = ?4", "new": "AND chunk_index >= ?3 * 0 AND model_version = ?4", "run": "cargo test -p vault --features vec --lib search::vector::tests", "tests": ["search::vector::tests::row_text_is_the_named_row_of_the_active_model"]},
+  {"break": "chunk texts mix models", "file": "vault/src/search/vector.rs", "old": "AND kind = ?2 AND model_version = ?3 ORDER BY chunk_index", "new": "AND kind = ?2 AND model_version != ?3 ORDER BY chunk_index", "run": "cargo test -p vault --features vec --lib search::vector::tests", "tests": ["search::vector::tests::row_text_is_the_named_row_of_the_active_model"]},
+  {"break": "summary mode scores the matched chunk", "file": "oracle/src/server/pipeline.rs", "old": "if cfg.rerank.text == RerankText::Matched {", "new": "if cfg.rerank.text != RerankText::Matched {", "run": "cargo test -p oracle --lib pipeline::tests::matched", "tests": ["server::pipeline::tests::matched::summary_text_is_what_rerank_scored_before_the_option_existed", "server::pipeline::tests::matched::matched_scores_a_chunk_won_note_on_the_chunk_that_won_it"]},
+  {"break": "summary-won notes count as chunk-won", "file": "oracle/src/server/pipeline.rs", "old": ".filter(|hit| hit.kind == EmbeddingKind::TranscriptChunk)", "new": ".filter(|hit| hit.distance.is_finite())", "run": "cargo test -p oracle --lib pipeline::tests::matched", "tests": ["server::pipeline::tests::matched::the_closest_row_of_any_query_variant_wins_the_note"]},
+  {"break": "the first query variant decides", "file": "oracle/src/server/pipeline.rs", "old": "if hit.distance < b.distance {", "new": "if hit.distance < b.distance - 9.0 {", "run": "cargo test -p oracle --lib pipeline::tests::matched", "tests": ["server::pipeline::tests::matched::the_closest_row_of_any_query_variant_wins_the_note"]},
+  {"break": "a vanished chunk is scored as empty text", "file": "oracle/src/server/pipeline.rs", "old": "        Ok(text)\n    }\n\n    /// True when the note at", "new": "        Ok(text.or(Some(String::new())))\n    }\n\n    /// True when the note at", "run": "cargo test -p oracle --lib pipeline::tests::matched", "tests": ["server::pipeline::tests::matched::a_chunk_that_is_gone_falls_back_to_the_summary"]},
+  {"break": "matched is the default", "file": "oracle/src/config.rs", "old": "    #[default]\n    Summary,\n", "new": "    Summary,\n    #[default]\n", "run": "cargo test -p oracle --lib rerank_text", "tests": ["config::tests::rerank_text_defaults_to_summary_and_parses"]},
+  {"break": "a window may exceed the cap", "file": "oracle/src/eval/chunk.rs", "old": "Some(window) if joined <= max_chars", "new": "Some(window) if joined <= max_chars + 8", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::windows_hold_every_chunk_and_never_exceed_the_cap"]},
+  {"break": "a window is keyed like a note text", "file": "oracle/src/eval/chunk.rs", "old": "const WINDOW_KEY: &str = \"chunks:\";", "new": "const WINDOW_KEY: &str = \"\";", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::a_window_never_shares_a_cache_key_with_a_note_text"]},
+  {"break": "only arm A notes are graded on chunks", "file": "oracle/src/eval/chunk.rs", "old": "metrics::pool(&[top(a), top(b)])", "new": "{ let _ = top(b); metrics::pool(&[top(a)]) }", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::the_grade_is_the_same_whichever_arm_surfaced_the_note_and_on_a_rerun"]},
+  {"break": "the last window decides, not the best", "file": "oracle/src/eval/chunk.rs", "old": "*best = (*best).max(score);", "new": "*best = score;", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::the_grade_is_the_same_whichever_arm_surfaced_the_note_and_on_a_rerun"]},
+  {"break": "window grades are not cached", "file": "oracle/src/eval/chunk.rs", "old": "cache.put(&key(query_key(p.query), &p.path, w, opts), judgment)?;", "new": "let _ = (w, judgment);", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::the_grade_is_the_same_whichever_arm_surfaced_the_note_and_on_a_rerun", "eval::chunk::tests::a_failed_window_fails_the_run_and_is_never_a_grade"]},
+  {"break": "a top-graded note is judged again", "file": "oracle/src/eval/chunk.rs", "old": "if *grade == MAX_SCORE {", "new": "if *grade > MAX_SCORE {", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::a_pair_at_the_top_grade_buys_no_more_windows"]},
+  {"break": "a pair at the top grade keeps buying", "file": "oracle/src/eval/chunk.rs", "old": "if top {", "new": "if top && w.text.is_empty() {", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::a_pair_at_the_top_grade_buys_no_more_windows"]},
+  {"break": "a failed window is dropped", "file": "oracle/src/eval/chunk.rs", "old": "fail_on_missing(\"chunk window(s)\", &missing)?;", "new": "let _ = &missing;", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::a_failed_window_fails_the_run_and_is_never_a_grade"]},
+  {"break": "the chunk-aware rows are the note-text rows", "file": "oracle/src/eval.rs", "old": "compare, &grades, &[CONFIGURED_LABEL", "new": "compare, { let _ = &grades; note_grades }, &[CONFIGURED_LABEL", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::the_chunk_aware_table_is_added_below_an_unchanged_ndcg_report"]},
+  {"break": "a single-arm run ignores the metric", "file": "oracle/src/eval.rs", "old": "if opts.metric == Metric::ChunkAware && !opts.is_paired() {", "new": "if opts.metric == Metric::ChunkAware && opts.is_paired() {", "run": "cargo test -p oracle --lib eval::chunk", "tests": ["eval::chunk::tests::chunk_aware_needs_an_arm_b"]},
+  {"break": "chunk-aware is dropped at the CLI", "file": "sb/src/cli/oracle.rs", "old": "EvalMetric::ChunkAware => Self::ChunkAware", "new": "EvalMetric::ChunkAware => Self::Ndcg", "run": "cargo test -p sb --lib cli::oracle", "tests": ["cli::oracle::tests::metric_defaults_to_ndcg_and_takes_chunk_aware_in_any_case"]},
+  {"break": "an integer inside prose is a grade", "file": "oracle/src/eval/judge.rs", "old": ".lines()\n        .filter_map(", "new": ".split(|c: char| !c.is_ascii_digit())\n        .filter_map(", "run": "cargo test -p oracle --lib eval::judge", "tests": ["eval::judge::tests::an_integer_inside_prose_is_not_a_grade"]},
+  {"break": "a number off the scale is clamped", "file": "oracle/src/eval/judge.rs", "old": ".filter(|grade| *grade <= MAX_SCORE)", "new": ".map(|grade: u8| grade.min(MAX_SCORE))", "run": "cargo test -p oracle --lib eval::judge", "tests": ["eval::judge::tests::a_number_off_the_scale_is_not_a_grade"]},
+  {"break": "the first of two grades wins", "file": "oracle/src/eval/judge.rs", "old": "if let [grade] = grades[..] {", "new": "if let [grade, ..] = grades[..] {", "run": "cargo test -p oracle --lib eval::judge", "tests": ["eval::judge::tests::a_grade_on_its_own_line_counts_unless_another_line_disagrees"]}
+]
+```

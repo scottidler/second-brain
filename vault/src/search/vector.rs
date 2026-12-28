@@ -34,11 +34,17 @@ pub struct VectorHit {
     /// L2-normalized (bge-small outputs unit vectors), so
     /// `distance = 1.0 - dot_product`. Smaller is closer.
     pub distance: f32,
+    /// The kind of the row that won the note.
+    pub kind: EmbeddingKind,
+    /// The winning row's index within its kind.
+    pub chunk_index: u32,
 }
 
 /// Discriminates summary, transcript-chunk, and claim rows in
 /// `note_embeddings`. Maps 1:1 to the `kind TEXT CHECK (...)` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `search_vector` breaks an exact distance tie in declaration order, so a
+/// summary beats a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EmbeddingKind {
     Summary,
     TranscriptChunk,
@@ -61,6 +67,15 @@ impl EmbeddingKind {
             EmbeddingKind::TranscriptChunk => "transcript-chunk",
             EmbeddingKind::Claim => "claim",
         }
+    }
+
+    /// The kind a `note_embeddings.kind` value names. Any other value is an
+    /// error: the column's CHECK constraint makes it unreachable.
+    fn from_column(kind: &str) -> Result<Self> {
+        [Self::Summary, Self::TranscriptChunk, Self::Claim]
+            .into_iter()
+            .find(|k| k.as_str() == kind)
+            .ok_or_else(|| eyre::eyre!("note_embeddings row carries unknown kind {kind:?}"))
     }
 
     /// This kind's embed recipe: the version of everything that decides the
@@ -254,7 +269,7 @@ pub(super) fn vector_filter(
     status: Option<&str>,
 ) -> Filter {
     Filter::new(
-        "SELECT e.note_path, e.embedding, e.dim, e.kind
+        "SELECT e.note_path, e.embedding, e.dim, e.kind, e.chunk_index
              FROM note_embeddings e
              JOIN notes n ON n.path = e.note_path
              WHERE e.model_version = ?",
@@ -280,7 +295,9 @@ impl SearchIndex {
     /// operator can make a kind win a note less often (the retrieval
     /// invariant "claim rows add recall, never displace precision"). All
     /// zero is the plain min-reduce. A returned `VectorHit::distance`
-    /// includes the winning row's offset.
+    /// includes the winning row's offset, and `kind` and `chunk_index` name
+    /// that row. Rows of one note at the same distance are decided by kind,
+    /// then by the lower chunk index.
     ///
     /// The note-side filters (`tags`, `note_type`, `status`) are
     /// pushed into SQL so the scan only visits rows that pass them;
@@ -324,7 +341,7 @@ impl SearchIndex {
         // A HashMap is faster than a Vec<(path,best)> linear scan once
         // candidate counts cross ~500.
         use std::collections::HashMap;
-        let mut best: HashMap<String, f32> = HashMap::new();
+        let mut best: HashMap<String, (f32, EmbeddingKind, u32)> = HashMap::new();
         let mut rows = stmt.query(rusqlite::params_from_iter(&f.params))?;
         while let Some(row) = rows.next()? {
             let note_path: String = row.get(0)?;
@@ -341,18 +358,24 @@ impl SearchIndex {
             let kind: String = row.get(3)?;
             let dot = dot_product_from_bytes(query_vec, &bytes);
             let distance = 1.0_f32 - dot + offsets.for_kind(&kind)?;
+            let row = (distance, EmbeddingKind::from_column(&kind)?, row.get(4)?);
             best.entry(note_path)
-                .and_modify(|d| {
-                    if distance < *d {
-                        *d = distance;
+                .and_modify(|b| {
+                    if row < *b {
+                        *b = row;
                     }
                 })
-                .or_insert(distance);
+                .or_insert(row);
         }
 
         let mut hits: Vec<VectorHit> = best
             .into_iter()
-            .map(|(note_path, distance)| VectorHit { note_path, distance })
+            .map(|(note_path, (distance, kind, chunk_index))| VectorHit {
+                note_path,
+                distance,
+                kind,
+                chunk_index,
+            })
             .collect();
         // Distance asc, then note_path asc as a stable tiebreaker. Without it,
         // notes with bitwise-equal cosine distance fall back to the random
@@ -1050,14 +1073,28 @@ impl SearchIndex {
         ))
     }
 
-    /// Every `text` embedded for a note's `kind`, in chunk order. Lets tests in
-    /// other crates assert on all of a note's chunks, not just chunk 0.
-    #[cfg(any(test, feature = "test-util"))]
+    /// The `text` of one row of the active model: the row a [`VectorHit`]
+    /// names. `None` when it is gone (cortex re-embedded the note since).
+    pub fn embedding_row_text(&self, note_path: &str, kind: EmbeddingKind, chunk_index: u32) -> Result<Option<String>> {
+        optional_row(self.conn.query_row(
+            "SELECT text FROM note_embeddings
+                 WHERE note_path = ?1 AND kind = ?2 AND chunk_index = ?3 AND model_version = ?4",
+            params![note_path, kind.as_str(), chunk_index, self.active_embedding_model()?],
+            |row| row.get(0),
+        ))
+    }
+
+    /// Every `text` the active model embedded for a note's `kind`, in chunk
+    /// order.
     pub fn embedding_texts(&self, note_path: &str, kind: EmbeddingKind) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT text FROM note_embeddings WHERE note_path = ?1 AND kind = ?2 ORDER BY chunk_index")?;
-        let rows = stmt.query_map(params![note_path, kind.as_str()], |row| row.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT text FROM note_embeddings
+                 WHERE note_path = ?1 AND kind = ?2 AND model_version = ?3 ORDER BY chunk_index",
+        )?;
+        let rows = stmt.query_map(
+            params![note_path, kind.as_str(), self.active_embedding_model()?],
+            |row| row.get(0),
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 

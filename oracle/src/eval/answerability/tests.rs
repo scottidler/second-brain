@@ -1,5 +1,5 @@
-use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::eval::EvalQuery;
@@ -10,7 +10,7 @@ struct TextJudge {
     note: u8,
     source: u8,
     fail: bool,
-    calls: Cell<usize>,
+    calls: AtomicUsize,
 }
 
 impl TextJudge {
@@ -19,14 +19,14 @@ impl TextJudge {
             note,
             source,
             fail: false,
-            calls: Cell::new(0),
+            calls: AtomicUsize::new(0),
         }
     }
 }
 
 impl RelevanceJudge for TextJudge {
     fn judge(&self, _query: &str, _title: &str, text: &str) -> Result<u8> {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         if self.fail {
             return Err(eyre!("vendor down"));
         }
@@ -95,7 +95,11 @@ fn zero_compared_pairs_is_inconclusive_not_a_loss_count_of_zero() {
     assert_eq!(report.verdict(), LossVerdict::Inconclusive);
     assert_eq!(report.compared(), 0);
     assert_eq!(report.eligible(), 3);
-    assert_eq!(judge.calls.get(), 0, "no source was readable, so nothing is judged");
+    assert_eq!(
+        judge.calls.load(Ordering::Relaxed),
+        0,
+        "no source was readable, so nothing is judged"
+    );
     let text = report.render();
     assert!(text.contains("distillation loss: INCONCLUSIVE"), "{text}");
     assert!(!text.contains("distillation loss: 0 of"), "{text}");
@@ -138,7 +142,11 @@ fn every_hit_gets_one_outcome_and_only_compared_pairs_are_scored() {
     assert_eq!(report.verdict(), LossVerdict::Measured { losses: 2, compared: 2 });
     assert_eq!(report.losses[0].path, "b.md");
     assert_eq!((report.losses[0].source_score, report.losses[0].note_score), (3, 1));
-    assert_eq!(judge.calls.get(), 4, "note and source, per compared pair");
+    assert_eq!(
+        judge.calls.load(Ordering::Relaxed),
+        4,
+        "note and source, per compared pair"
+    );
 
     let text = report.render();
     for needle in [
@@ -188,11 +196,15 @@ fn source_and_note_judgments_are_cached_under_distinct_keys() {
     let r = reader(&["tr-1"], &[]);
     let first = TextJudge::new(1, 3);
     evaluate(&queries(1), &hits, &r, &cache, &first, &opts()).expect("eval");
-    assert_eq!(first.calls.get(), 2);
+    assert_eq!(first.calls.load(Ordering::Relaxed), 2);
 
     let second = TextJudge::new(3, 0);
     let report = evaluate(&queries(1), &hits, &r, &cache, &second, &opts()).expect("eval");
-    assert_eq!(second.calls.get(), 0, "both judgments come from the cache");
+    assert_eq!(
+        second.calls.load(Ordering::Relaxed),
+        0,
+        "both judgments come from the cache"
+    );
     assert_eq!(
         report.losses.len(),
         1,

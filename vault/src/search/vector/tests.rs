@@ -930,6 +930,65 @@ fn search_vector_max_pool_picks_best_representation_min_distance() {
     );
 }
 
+/// A note with a summary and three chunks, and the embedder that made them.
+fn chunked_note(summary: &str, chunks: [&str; 3]) -> (SearchIndex, MockEmbedder) {
+    let mut index = SearchIndex::open_memory().expect("open");
+    let m = MockEmbedder::new(64, "mock-winner");
+    index.set_active_embedding(m.model_version(), m.dim()).expect("set");
+    insert_note(&index, "notes/v.md", "youtube", 100);
+    upsert_summary(&index, &m, "notes/v.md", summary, 100);
+    let rows = chunks.map(|t| (t.to_string(), m.embed_one(t).expect("embed")));
+    index
+        .swap_transcript_chunks("notes/v.md", &rows, m.model_version(), 100)
+        .expect("swap");
+    (index, m)
+}
+
+/// The hit names the row that won the note. At equal distance the summary
+/// wins, then the lower chunk index.
+#[test]
+fn search_vector_names_the_row_that_won() {
+    let (index, m) = chunked_note("alpha one", ["beta two", "gamma three", "gamma three"]);
+    let winner = |query: &str| {
+        let q = m.embed_one(query).expect("q");
+        let hits = index
+            .search_vector(&q, 10, None, false, None, None, &KindOffsets::default())
+            .expect("search");
+        (hits[0].kind, hits[0].chunk_index)
+    };
+    assert_eq!(winner("alpha one"), (EmbeddingKind::Summary, 0));
+    assert_eq!(winner("beta two"), (EmbeddingKind::TranscriptChunk, 0));
+    assert_eq!(
+        winner("gamma three"),
+        (EmbeddingKind::TranscriptChunk, 1),
+        "two equal chunks"
+    );
+
+    let (index, m) = chunked_note("same words", ["same words", "other", "else"]);
+    let q = m.embed_one("same words").expect("q");
+    let hits = index
+        .search_vector(&q, 10, None, false, None, None, &KindOffsets::default())
+        .expect("search");
+    assert_eq!(hits[0].kind, EmbeddingKind::Summary, "a summary beats an equal chunk");
+}
+
+#[test]
+fn row_text_is_the_named_row_of_the_active_model() {
+    let (mut index, m) = chunked_note("alpha one", ["beta two", "gamma three", "delta four"]);
+    let chunk = EmbeddingKind::TranscriptChunk;
+    let row = |index: &SearchIndex, i: u32| index.embedding_row_text("notes/v.md", chunk, i).expect("read");
+    assert_eq!(row(&index, 1).as_deref(), Some("gamma three"));
+    assert_eq!(row(&index, 9), None);
+    assert_eq!(
+        index.embedding_texts("notes/v.md", chunk).expect("texts"),
+        ["beta two", "gamma three", "delta four"]
+    );
+
+    index.set_active_embedding("another-model", m.dim()).expect("set");
+    assert_eq!(row(&index, 1), None, "a row of another model is not this model's text");
+    assert!(index.embedding_texts("notes/v.md", chunk).expect("texts").is_empty());
+}
+
 #[test]
 fn semantic_neighbors_ranks_by_cosine_and_honors_k_and_threshold() {
     let index = SearchIndex::open_memory().expect("open");

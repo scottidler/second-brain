@@ -387,6 +387,21 @@ fn rerank_extra_graph_defaults_off_and_parses() {
 }
 
 #[test]
+fn rerank_text_defaults_to_summary_and_parses() {
+    for (yaml, want) in [
+        ("", RerankText::Summary),
+        ("retrieval:\n  rerank: {input-k: 25}", RerankText::Summary),
+        ("retrieval:\n  rerank: {text: summary}", RerankText::Summary),
+        ("retrieval:\n  rerank: {text: matched}", RerankText::Matched),
+    ] {
+        let cfg: Config = serde_yaml::from_str(yaml).expect("loads");
+        assert_eq!(cfg.retrieval.rerank.text, want, "{yaml:?}");
+        assert!(cfg.retrieval.rerank.enabled, "{yaml:?}");
+    }
+    assert!(serde_yaml::from_str::<Config>("retrieval:\n  rerank: {text: chunk}").is_err());
+}
+
+#[test]
 fn rerank_extra_bm25_defaults_off_and_parses() {
     for yaml in ["", "retrieval:\n  rerank:\n    extra: {bm25: {}}"] {
         let cfg: Config = serde_yaml::from_str(yaml).expect("loads");

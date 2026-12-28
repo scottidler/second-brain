@@ -171,6 +171,7 @@ fn displaced_notes_follow_the_reranked_list_in_fused_order() {
         &rerank_cfg(4, u64::MAX),
         "query",
         fused,
+        &ChunkWinners::new(),
         &extras,
         &MockReranker::new(),
     )
@@ -200,8 +201,15 @@ fn a_list_that_is_not_reranked_holds_no_extras() {
     for mode in [ExtraMode::Substitute, ExtraMode::Additive] {
         let (db, fused) = five_note_db();
         let extras = [proposal(mode, &["notes/x.md", "notes/y.md"])];
-        let over =
-            OracleMcpServer::rerank_within_budget(&db, &rerank_cfg(4, 0), "query", fused.clone(), &extras, &SlowMock);
+        let over = OracleMcpServer::rerank_within_budget(
+            &db,
+            &rerank_cfg(4, 0),
+            "query",
+            fused.clone(),
+            &ChunkWinners::new(),
+            &extras,
+            &SlowMock,
+        );
         match over.expect("rerank") {
             RerankOutcome::OverBudget(got) => assert_eq!(got, fused, "{mode:?}"),
             _ => panic!("expected OverBudget"),
@@ -211,6 +219,7 @@ fn a_list_that_is_not_reranked_holds_no_extras() {
             &rerank_cfg(4, u64::MAX),
             "query",
             fused.clone(),
+            &ChunkWinners::new(),
             &extras,
             &ErrMock,
         );

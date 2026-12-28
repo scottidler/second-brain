@@ -8,13 +8,14 @@
 //! reach `server.rs`'s private consts and sibling helper methods directly.
 
 use super::{GRAPH_HOP_DECAY, OracleMcpServer, RERANK_TEXT_MAX_CHARS};
-use crate::config::{ExcludeConfig, GraphAlgorithm, RerankConfig, RetrievalConfig};
+use crate::config::{ExcludeConfig, GraphAlgorithm, RerankConfig, RerankText, RetrievalConfig};
 use crate::tools::SearchMode;
 use rmcp::ErrorData as McpError;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use vault::search::{NoteRow, Reranker, SearchIndex, fts_natural_query};
+use vault::search::{EmbeddingKind, NoteRow, Reranker, SearchIndex, VectorHit, fts_natural_query};
 
 mod extra;
 use extra::{ExtraCandidates, RerankInput};
@@ -141,6 +142,28 @@ fn settle_rerank_outcome(outcome: RerankOutcome, streak: &AtomicU32, disabled: &
     }
 }
 
+/// Note path to the index of the transcript chunk that won the note.
+type ChunkWinners = HashMap<String, u32>;
+
+/// The notes a transcript chunk won across the query variants' hit lists. A
+/// note several variants found is decided by its closest row.
+fn chunk_winners(per_variant: &[Vec<VectorHit>]) -> ChunkWinners {
+    let mut best: HashMap<&str, &VectorHit> = HashMap::new();
+    for hit in per_variant.iter().flatten() {
+        best.entry(&hit.note_path)
+            .and_modify(|b| {
+                if hit.distance < b.distance {
+                    *b = hit;
+                }
+            })
+            .or_insert(hit);
+    }
+    best.into_values()
+        .filter(|hit| hit.kind == EmbeddingKind::TranscriptChunk)
+        .map(|hit| (hit.note_path.clone(), hit.chunk_index))
+        .collect()
+}
+
 /// How many candidates a retriever pulls for a call: its configured depth, or
 /// `limit` when the caller asks for more than that.
 fn retrieval_depth(configured: u32, limit: u32) -> u32 {
@@ -165,11 +188,7 @@ impl OracleMcpServer {
         Ok(rows.iter().map(|n| n.path.clone()).collect())
     }
 
-    /// Vector (brute-force cosine) retriever primitive: a ranked list of note
-    /// paths, top `k`. Calls `warn_if_no_embeddings` on the `VectorHit` slice
-    /// **before** mapping to `Vec<String>` — the warning needs the hit structs,
-    /// which are dropped at the path-map boundary, so it cannot be hoisted into
-    /// the caller. Shared by `run_search_mode` and `run_pipeline`.
+    /// [`Self::vector_hits`] as a ranked list of note paths.
     #[allow(clippy::too_many_arguments)]
     fn vector_paths(
         &self,
@@ -181,6 +200,23 @@ impl OracleMcpServer {
         status: Option<&str>,
         k: u32,
     ) -> Result<Vec<String>, McpError> {
+        let hits = self.vector_hits(db, query, tags, tags_all, note_type, status, k)?;
+        Ok(hits.into_iter().map(|h| h.note_path).collect())
+    }
+
+    /// Vector (brute-force cosine) retriever primitive: the top `k` notes, each
+    /// with the row that won it. Shared by `run_search_mode` and `run_pipeline`.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_hits(
+        &self,
+        db: &SearchIndex,
+        query: &str,
+        tags: Option<&[String]>,
+        tags_all: bool,
+        note_type: Option<&str>,
+        status: Option<&str>,
+        k: u32,
+    ) -> Result<Vec<VectorHit>, McpError> {
         let active_model = db.active_embedding_model().map_err(Self::err)?;
         let q_vec = match &self.query_embedder {
             Some(embedder) => embedder.embed_one(query),
@@ -199,7 +235,7 @@ impl OracleMcpServer {
             )
             .map_err(Self::err)?;
         self.warn_if_no_embeddings(db, &hits)?;
-        Ok(hits.iter().map(|h| h.note_path.clone()).collect())
+        Ok(hits)
     }
 
     /// Graph-expansion primitive: expand `seed_paths` along the materialized
@@ -554,6 +590,7 @@ impl OracleMcpServer {
             bm25 = cfg.methods.bm25.enabled,
             graph = cfg.methods.graph.enabled,
             rerank = cfg.rerank.enabled,
+            rerank_text = ?cfg.rerank.text,
             extra_graph = cfg.rerank.extra.graph.enabled,
             extra_bm25 = cfg.rerank.extra.bm25.enabled,
             transform = cfg.query_transform.enabled,
@@ -573,11 +610,12 @@ impl OracleMcpServer {
         // query variant and unions the lists before fusion - the identity for
         // the common single-query case, the multi-query union otherwise.
         let mut lists: Vec<(Vec<String>, f32)> = Vec::new();
+        let mut winners = ChunkWinners::new();
         if cfg.methods.vector.enabled {
             let per_variant = queries
                 .iter()
                 .map(|q| {
-                    self.vector_paths(
+                    self.vector_hits(
                         db,
                         q,
                         tags,
@@ -588,7 +626,14 @@ impl OracleMcpServer {
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            lists.push((crate::transform::union_lists(per_variant), 1.0));
+            if cfg.rerank.text == RerankText::Matched {
+                winners = chunk_winners(&per_variant);
+            }
+            let paths = per_variant
+                .into_iter()
+                .map(|hits| hits.into_iter().map(|h| h.note_path).collect())
+                .collect();
+            lists.push((crate::transform::union_lists(paths), 1.0));
         }
         if cfg.methods.bm25.enabled {
             let per_variant = queries
@@ -647,7 +692,7 @@ impl OracleMcpServer {
         // Stage 4 - rerank (cross-encoder): reorder the top `input_k` fused
         // candidates and any extra ones, latency-budgeted with a fail-open probe.
         let reranked = if cfg.rerank.enabled {
-            self.maybe_rerank(db, cfg, query, fused_paths, tags, tags_all, note_type, status)?
+            self.maybe_rerank(db, cfg, query, fused_paths, &winners, tags, tags_all, note_type, status)?
         } else {
             Reranked::unscored(fused_paths, RerankRun::Off)
         };
@@ -772,6 +817,7 @@ impl OracleMcpServer {
     /// scoring error latches it off immediately. Reranks only the head; the
     /// tail beyond `input_k` keeps its fused order. The enabled sources of
     /// `rerank.extra` add candidates to the head, under the caller's filters.
+    /// `winners` holds the chunks `rerank.text: matched` scores, else nothing.
     /// Returns the list and what the stage did.
     #[allow(clippy::too_many_arguments)]
     fn maybe_rerank(
@@ -780,6 +826,7 @@ impl OracleMcpServer {
         cfg: &RetrievalConfig,
         query: &str,
         fused_paths: Vec<String>,
+        winners: &ChunkWinners,
         tags: Option<&[String]>,
         tags_all: bool,
         note_type: Option<&str>,
@@ -814,7 +861,8 @@ impl OracleMcpServer {
         };
 
         let extras = self.extra_candidates(db, cfg, query, &fused_paths, tags, tags_all, note_type, status)?;
-        let outcome = Self::rerank_within_budget(db, &cfg.rerank, query, fused_paths, &extras, reranker.as_ref())?;
+        let outcome =
+            Self::rerank_within_budget(db, &cfg.rerank, query, fused_paths, winners, &extras, reranker.as_ref())?;
         Ok(settle_rerank_outcome(
             outcome,
             &RERANK_OVER_BUDGET_STREAK,
@@ -827,12 +875,14 @@ impl OracleMcpServer {
     /// list, or the fused order tagged with why (`OverBudget` for a projected
     /// batch over the budget, `Disable` for a probe scoring error). `extras`
     /// join the scored head per [`RerankInput::plan`]; a list that is not
-    /// reordered never holds them. Unit-tested with `MockReranker`.
+    /// reordered never holds them. A note in `winners` is scored on that chunk.
+    /// Unit-tested with `MockReranker`.
     fn rerank_within_budget(
         db: &SearchIndex,
         cfg: &RerankConfig,
         query: &str,
         fused_paths: Vec<String>,
+        winners: &ChunkWinners,
         extras: &[ExtraCandidates],
         reranker: &dyn Reranker,
     ) -> Result<RerankOutcome, McpError> {
@@ -845,11 +895,15 @@ impl OracleMcpServer {
         // without borrow conflicts.
         let input = RerankInput::plan(&fused_paths, input_k, extras);
 
-        // Resolve candidate texts (summary preferred, body fallback), truncated.
+        // Resolve candidate texts, truncated.
         let mut items: Vec<(String, String)> = Vec::with_capacity(input.scored.len());
         for path in &input.scored {
             if let Some(note) = db.get_note(path).map_err(Self::err)? {
-                let text = if !note.summary.is_empty() { note.summary } else { note.body };
+                let text = match Self::matched_chunk(db, path, winners)? {
+                    Some(chunk) => chunk,
+                    None if !note.summary.is_empty() => note.summary,
+                    None => note.body,
+                };
                 let text: String = text.chars().take(RERANK_TEXT_MAX_CHARS).collect();
                 items.push((path.clone(), text));
             }
@@ -885,6 +939,21 @@ impl OracleMcpServer {
         let top_score = *top_score;
         let out = scored.into_iter().map(|(path, _)| path).chain(input.rest).collect();
         Ok(RerankOutcome::Reordered(out, top_score))
+    }
+
+    /// The text of the chunk that won `path`, if one did. A row cortex replaced
+    /// since the vector scan is a WARN and `None`, so the search still answers.
+    fn matched_chunk(db: &SearchIndex, path: &str, winners: &ChunkWinners) -> Result<Option<String>, McpError> {
+        let Some(&chunk_index) = winners.get(path) else {
+            return Ok(None);
+        };
+        let text = db
+            .embedding_row_text(path, EmbeddingKind::TranscriptChunk, chunk_index)
+            .map_err(Self::err)?;
+        if text.is_none() {
+            warn!("rerank: chunk {chunk_index} of {path} is gone; scoring its summary");
+        }
+        Ok(text)
     }
 
     /// True when the note at `path` matches the (optional) schema filters.

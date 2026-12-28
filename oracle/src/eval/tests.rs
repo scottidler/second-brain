@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn jt(title: &str) -> JudgeText {
     JudgeText {
@@ -68,6 +69,7 @@ fn fixture() -> (Queries, Vec<QueryRun>) {
             ]),
             latency_ms: BTreeMap::from([("vector".to_string(), 30.0), (CONFIGURED_LABEL.to_string(), 120.0)]),
             rerank: Some(RerankRun::Ran),
+            ..QueryRun::default()
         },
         QueryRun {
             ranked: ranked(&[
@@ -81,6 +83,7 @@ fn fixture() -> (Queries, Vec<QueryRun>) {
             texts: texts(&[("notes/a.md", "A"), ("notes/e.md", "E")]),
             latency_ms: BTreeMap::from([("vector".to_string(), 10.0), (CONFIGURED_LABEL.to_string(), 80.0)]),
             rerank: Some(RerankRun::Ran),
+            ..QueryRun::default()
         },
     ];
     (queries, runs)
@@ -312,12 +315,12 @@ fn evaluate_flags_a_latched_off_rerank() {
 /// [`MockJudge`] that counts its calls.
 struct CountingJudge {
     inner: MockJudge,
-    calls: std::cell::Cell<usize>,
+    calls: AtomicUsize,
 }
 
 impl RelevanceJudge for CountingJudge {
     fn judge(&self, query: &str, title: &str, text: &str) -> Result<u8> {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.judge(query, title, text)
     }
 }
@@ -330,11 +333,11 @@ fn read_after_counts_pooled_reads_without_judging_or_moving_a_row() {
         let cache = cache::JudgmentCache::open_memory().expect("cache");
         let judge = CountingJudge {
             inner: judge(),
-            calls: std::cell::Cell::new(0),
+            calls: AtomicUsize::new(0),
         };
         let report =
             unwrap_report(evaluate(queries, runs, None, &cache, &judge, &EvalOpts::default()).expect("evaluate"));
-        (report, judge.calls.get())
+        (report, judge.calls.load(Ordering::Relaxed))
     };
     let (mut queries, runs) = fixture();
     let (plain, plain_calls) = run(&queries, &runs);
@@ -412,6 +415,7 @@ fn paired_fixture(b_first: &[bool]) -> (Queries, Vec<QueryRun>, Vec<QueryRun>) {
                     texts: BTreeMap::new(),
                     latency_ms: BTreeMap::from([("vector".to_string(), 10.0), (CONFIGURED_LABEL.to_string(), 50.0)]),
                     rerank: Some(RerankRun::Off),
+                    ..QueryRun::default()
                 }
             })
             .collect()

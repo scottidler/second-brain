@@ -18,6 +18,7 @@
 pub mod answerability;
 pub mod cache;
 pub mod calc;
+pub mod chunk;
 pub mod judge;
 pub mod metrics;
 pub mod mine;
@@ -28,6 +29,7 @@ pub mod stratum;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use eyre::{Context, Result, bail, eyre};
@@ -37,10 +39,11 @@ use crate::config::Config;
 use crate::server::{OracleMcpServer, RerankRun};
 use crate::tools::SearchMode;
 
+pub use chunk::ChunkTally;
 #[cfg(test)]
 pub use judge::MockJudge;
 pub use judge::{FabricJudge, RelevanceJudge};
-pub use paired::{PairedReport, PairedRow, Split, Verdict};
+pub use paired::{ChunkAware, PairedReport, PairedRow, PairedTables, Split, Verdict};
 pub use queries::{EvalQuery, Queries};
 pub use report::{AblationReport, CalibrationPanel, EvalReport, Latency, ModeReport, ReadAfter, RerankTally};
 pub use stratum::{ModeShares, PairedShares, StratumModes, StratumRow};
@@ -64,6 +67,17 @@ const MODE_ORDER: &[SearchMode] = &[
     SearchMode::GraphHybrid,
 ];
 
+/// What the paired report scores its lists on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Metric {
+    /// nDCG over the grade of each note's summary and claims.
+    #[default]
+    Ndcg,
+    /// Also nDCG over `max(note grade, best chunk grade)` ([`chunk`]), for the
+    /// configured pipeline. The `Ndcg` rows are still printed.
+    ChunkAware,
+}
+
 /// CLI-derived options for an eval run.
 #[derive(Debug, Clone)]
 pub struct EvalOpts {
@@ -81,6 +95,8 @@ pub struct EvalOpts {
     /// Arm B's p95 retrieval budget for a `ship` verdict. `None` reports
     /// latency without gating on it (the budget is phase-specific).
     pub latency_budget_ms: Option<u64>,
+    /// `ChunkAware` needs a paired run.
+    pub metric: Metric,
 }
 
 impl EvalOpts {
@@ -101,6 +117,7 @@ impl Default for EvalOpts {
             compare_db: None,
             compare_config: None,
             latency_budget_ms: None,
+            metric: Metric::Ndcg,
         }
     }
 }
@@ -126,6 +143,9 @@ pub struct JudgeText {
 pub struct QueryRun {
     pub ranked: BTreeMap<String, Vec<String>>,
     pub texts: BTreeMap<String, JudgeText>,
+    /// Pooled path to the windows over its stored chunks, for the
+    /// chunk-aware metric. Empty without it; a note with no chunk row is absent.
+    pub chunks: BTreeMap<String, Arc<Vec<JudgeText>>>,
     /// Wall-clock milliseconds per label, retrieval only (no judging).
     pub latency_ms: BTreeMap<String, f64>,
     /// The `configured` target's rerank stage; `None` when not recorded.
@@ -210,6 +230,9 @@ pub fn run(config: &Config, opts: &EvalOpts) -> Result<EvalOutcome> {
         paired = opts.is_paired(),
         "eval::run"
     );
+    if opts.metric == Metric::ChunkAware && !opts.is_paired() {
+        bail!("the chunk-aware metric needs a paired run");
+    }
     let queries = Queries::load(&opts.queries_path)?;
     let server = open_arm(config.clone(), &config.db_path())?;
     let cache = cache::JudgmentCache::open(&eval_cache_path(config))?;
@@ -222,7 +245,11 @@ pub fn run(config: &Config, opts: &EvalOpts) -> Result<EvalOutcome> {
     }
     let compare = open_compare_arm(config, opts)?;
     let compare_runs = retrieve(&compare, &queries, opts)?;
-    attach_texts(&[&server, &compare], &mut runs, Some(&compare_runs))?;
+    let servers = [&server, &compare];
+    attach_texts(&servers, &mut runs, Some(&compare_runs))?;
+    if opts.metric == Metric::ChunkAware {
+        chunk::attach(&servers, &mut runs, &compare_runs, opts.k as usize)?;
+    }
     evaluate(&queries, &runs, Some(&compare_runs), &cache, &judge, opts)
 }
 
@@ -541,20 +568,7 @@ pub fn evaluate(
         per_query.push(judgments);
     }
 
-    if !missing.is_empty() {
-        const SHOWN: usize = 10;
-        bail!(
-            "{} pooled note(s) have no judgment; the run fails rather than score them 0. \
-             Judged pairs are cached, so a rerun retries only these:\n  {}{}",
-            missing.len(),
-            missing.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("\n  "),
-            if missing.len() > SHOWN {
-                format!("\n  ... and {} more", missing.len() - SHOWN)
-            } else {
-                String::new()
-            },
-        );
-    }
+    fail_on_missing("pooled note(s)", &missing)?;
 
     if let Some(path) = &opts.emit_calibration {
         let yaml = serde_yaml::to_string(&sheet).context("serializing calibration sheet")?;
@@ -564,7 +578,24 @@ pub fn evaluate(
     }
 
     let paired = match compare {
-        Some(b) => Some(paired_report(queries, runs, b, &per_query, &labels, opts)?),
+        Some(b) => {
+            let chunk_aware = match opts.metric {
+                Metric::Ndcg => None,
+                Metric::ChunkAware => Some(chunk_aware(queries, runs, b, &per_query, cache, judge, opts)?),
+            };
+            let tables = paired_tables(queries, runs, b, &per_query, &labels, opts)?;
+            Some(PairedReport {
+                rows: tables.rows,
+                strata: tables.strata,
+                gain_shares: tables.gain_shares,
+                compare_db: opts.compare_db.as_ref().map(|p| p.display().to_string()),
+                compare_config: opts.compare_config.as_ref().map(|p| p.display().to_string()),
+                latency_budget_ms: opts.latency_budget_ms,
+                rerank_a: RerankTally::from_runs(runs.iter().filter_map(|r| r.rerank)),
+                rerank_b: RerankTally::from_runs(b.iter().filter_map(|r| r.rerank)),
+                chunk_aware,
+            })
+        }
         None => None,
     };
 
@@ -642,6 +673,42 @@ pub fn evaluate(
     Ok(EvalOutcome::Report(Box::new(report)))
 }
 
+/// Fail the run when any judgment is missing, naming the first few.
+fn fail_on_missing(what: &str, missing: &[String]) -> Result<()> {
+    const SHOWN: usize = 10;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{} {what} have no judgment; the run fails rather than score them 0. \
+         Judged pairs are cached, so a rerun retries only these:\n  {}{}",
+        missing.len(),
+        missing.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("\n  "),
+        if missing.len() > SHOWN {
+            format!("\n  ... and {} more", missing.len() - SHOWN)
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// The configured target's paired rows on chunk-aware grades. The legacy
+/// targets have no chunk-aware row: no decision reads them, and grading their
+/// pools costs judge calls.
+fn chunk_aware(
+    queries: &Queries,
+    runs: &[QueryRun],
+    compare: &[QueryRun],
+    note_grades: &[metrics::Judgments],
+    cache: &cache::JudgmentCache,
+    judge: &dyn RelevanceJudge,
+    opts: &EvalOpts,
+) -> Result<ChunkAware> {
+    let (grades, tally) = chunk::raise(queries, runs, compare, note_grades, cache, judge, opts)?;
+    let tables = paired_tables(queries, runs, compare, &grades, &[CONFIGURED_LABEL.to_string()], opts)?;
+    Ok(ChunkAware { tables, tally })
+}
+
 /// One row per target over `runs`, whose scores are `scores`.
 fn mode_reports(labels: &[String], scores: &ScoresByTarget, runs: &[&QueryRun]) -> Vec<ModeReport> {
     labels
@@ -659,14 +726,14 @@ fn mode_reports(labels: &[String], scores: &ScoresByTarget, runs: &[&QueryRun]) 
 /// over all queries and then over each stratum's.
 /// A target present on one arm only is a malformed run and fails loudly; a
 /// target absent from both (never true of a live run) contributes no pair.
-fn paired_report(
+fn paired_tables(
     queries: &Queries,
     runs: &[QueryRun],
     compare: &[QueryRun],
     judgments: &[metrics::Judgments],
     labels: &[String],
     opts: &EvalOpts,
-) -> Result<PairedReport> {
+) -> Result<PairedTables> {
     let k = opts.k as usize;
     let strata = queries.strata();
     let mut rows = Vec::with_capacity(labels.len() * Split::ALL.len());
@@ -730,12 +797,7 @@ fn paired_report(
         }
     }
     stratum_rows.sort_by(|a, b| a.stratum.cmp(&b.stratum));
-    Ok(PairedReport {
-        compare_db: opts.compare_db.as_ref().map(|p| p.display().to_string()),
-        compare_config: opts.compare_config.as_ref().map(|p| p.display().to_string()),
-        latency_budget_ms: opts.latency_budget_ms,
-        rerank_a: RerankTally::from_runs(runs.iter().filter_map(|r| r.rerank)),
-        rerank_b: RerankTally::from_runs(compare.iter().filter_map(|r| r.rerank)),
+    Ok(PairedTables {
         rows,
         strata: stratum_rows,
         gain_shares,

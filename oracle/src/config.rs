@@ -334,9 +334,24 @@ pub struct RerankConfig {
     /// (`RERANK_OVER_BUDGET_LATCH_AFTER` in `server::pipeline`).
     #[serde(default = "default_rerank_latency_budget_ms")]
     pub latency_budget_ms: u64,
+    /// What a candidate is scored on.
+    #[serde(default)]
+    pub text: RerankText,
     /// Notes outside the fused head that join the rerank input.
     #[serde(default)]
     pub extra: RerankExtraConfig,
+}
+
+/// The text the cross-encoder scores a candidate on.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RerankText {
+    /// The note's summary, or its body when it has none.
+    #[default]
+    Summary,
+    /// The transcript chunk that won the note its place in the vector list.
+    /// Every other candidate keeps the `summary` text.
+    Matched,
 }
 
 /// The sources of extra rerank candidates (`retrieval.rerank.extra`). Off by
@@ -418,6 +433,7 @@ impl Default for RerankConfig {
             model: default_rerank_model(),
             input_k: default_rerank_input_k(),
             latency_budget_ms: default_rerank_latency_budget_ms(),
+            text: RerankText::default(),
             extra: RerankExtraConfig::default(),
         }
     }

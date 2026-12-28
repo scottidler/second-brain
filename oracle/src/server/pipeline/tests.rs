@@ -11,6 +11,7 @@ use vault::note::Note;
 use vault::search::{BatchUpsert, Edge, EmbeddingKind, MockReranker, SearchIndex};
 
 mod extra;
+mod matched;
 mod tombstone;
 
 fn seed(db: &SearchIndex, path: &str, body: &str) {
@@ -63,7 +64,9 @@ fn rerank_reorders_head_preserves_tail() {
     let cfg = rerank_cfg(2, u64::MAX);
     let reranker = MockReranker::new();
 
-    let outcome = OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused, &[], &reranker).expect("rerank");
+    let outcome =
+        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused, &ChunkWinners::new(), &[], &reranker)
+            .expect("rerank");
     match outcome {
         RerankOutcome::Reordered(paths, top_score) => {
             let best = reranker.score("query", &["query content"]).expect("score")[0];
@@ -410,7 +413,8 @@ fn rerank_input_k_zero_fails_open() {
     let reranker = MockReranker::new();
 
     let outcome =
-        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &[], &reranker).expect("rerank");
+        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &ChunkWinners::new(), &[], &reranker)
+            .expect("rerank");
     match outcome {
         RerankOutcome::FailOpen(paths) => assert_eq!(paths, fused),
         _ => panic!("expected FailOpen"),
@@ -427,7 +431,8 @@ fn rerank_single_candidate_fails_open() {
     let reranker = MockReranker::new();
 
     let outcome =
-        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &[], &reranker).expect("rerank");
+        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &ChunkWinners::new(), &[], &reranker)
+            .expect("rerank");
     match outcome {
         RerankOutcome::FailOpen(paths) => assert_eq!(paths, fused),
         _ => panic!("expected FailOpen"),
@@ -472,9 +477,25 @@ fn two_note_db() -> (SearchIndex, Vec<String>) {
 fn settle_one(over_budget: bool, streak: &AtomicU32, disabled: &AtomicBool) -> (Vec<String>, RerankRun) {
     let (db, fused) = two_note_db();
     let outcome = if over_budget {
-        OracleMcpServer::rerank_within_budget(&db, &rerank_cfg(2, 0), "query", fused, &[], &SlowMock)
+        OracleMcpServer::rerank_within_budget(
+            &db,
+            &rerank_cfg(2, 0),
+            "query",
+            fused,
+            &ChunkWinners::new(),
+            &[],
+            &SlowMock,
+        )
     } else {
-        OracleMcpServer::rerank_within_budget(&db, &rerank_cfg(2, u64::MAX), "query", fused, &[], &MockReranker::new())
+        OracleMcpServer::rerank_within_budget(
+            &db,
+            &rerank_cfg(2, u64::MAX),
+            "query",
+            fused,
+            &ChunkWinners::new(),
+            &[],
+            &MockReranker::new(),
+        )
     }
     .expect("rerank");
     let settled = settle_rerank_outcome(outcome, streak, disabled);
@@ -494,7 +515,8 @@ fn rerank_over_budget_reports_over_budget_not_disable() {
     let cfg = rerank_cfg(2, 0);
 
     let outcome =
-        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &[], &SlowMock).expect("rerank");
+        OracleMcpServer::rerank_within_budget(&db, &cfg, "query", fused.clone(), &ChunkWinners::new(), &[], &SlowMock)
+            .expect("rerank");
     match outcome {
         RerankOutcome::OverBudget(paths) => assert_eq!(paths, fused),
         _ => panic!("expected OverBudget"),
@@ -506,9 +528,16 @@ fn rerank_over_budget_reports_over_budget_not_disable() {
 #[test]
 fn rerank_probe_error_latches_immediately() {
     let (db, fused) = two_note_db();
-    let outcome =
-        OracleMcpServer::rerank_within_budget(&db, &rerank_cfg(2, u64::MAX), "query", fused.clone(), &[], &ErrMock)
-            .expect("rerank");
+    let outcome = OracleMcpServer::rerank_within_budget(
+        &db,
+        &rerank_cfg(2, u64::MAX),
+        "query",
+        fused.clone(),
+        &ChunkWinners::new(),
+        &[],
+        &ErrMock,
+    )
+    .expect("rerank");
     let streak = AtomicU32::new(0);
     let disabled = AtomicBool::new(false);
     let settled = settle_rerank_outcome(outcome, &streak, &disabled);

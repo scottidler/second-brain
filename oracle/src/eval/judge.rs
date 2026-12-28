@@ -21,7 +21,8 @@ pub const MAX_SCORE: u8 = 3;
 pub const HIT_THRESHOLD: u8 = 2;
 
 /// Grades the relevance of a note to a query on a `0..=MAX_SCORE` scale.
-pub trait RelevanceJudge {
+/// `Sync`, because [`super::chunk`] judges from several threads.
+pub trait RelevanceJudge: Sync {
     /// Returns the graded relevance of `note_text` (a note titled `note_title`)
     /// to `query`. Implementations must clamp to `0..=MAX_SCORE`.
     fn judge(&self, query: &str, note_title: &str, note_text: &str) -> Result<u8>;
@@ -142,17 +143,21 @@ pub fn judge_input_budget(input: &str, note_text: &str, max_chars: usize) -> usi
     max_chars + framing
 }
 
-/// Parse a graded score from a judge reply: the first integer token, clamped to
-/// `0..=MAX_SCORE`. Errors when the reply contains no integer (caller treats the
-/// pair as uncovered rather than silently scoring 0).
+/// Parse a judge reply: a line that is one integer `0..=MAX_SCORE` and nothing
+/// else. The pattern asks for that alone, so an integer inside prose ("a 2024
+/// paper") is an error, never a grade. Two lines that disagree are one too.
 pub fn parse_score(reply: &str) -> Result<u8> {
-    for token in reply.split(|c: char| !c.is_ascii_digit()) {
-        if let Ok(n) = token.parse::<u32>() {
-            return Ok((n.min(MAX_SCORE as u32)) as u8);
-        }
+    let mut grades: Vec<u8> = reply
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .filter(|grade| *grade <= MAX_SCORE)
+        .collect();
+    grades.dedup();
+    if let [grade] = grades[..] {
+        return Ok(grade);
     }
     bail!(
-        "judge reply contains no integer score: {:?}",
+        "judge reply is not one grade: {:?}",
         reply.chars().take(80).collect::<String>()
     )
 }

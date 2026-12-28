@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 
 use crate::eval::cache::fnv1a;
+use crate::eval::chunk::ChunkTally;
 use crate::eval::metrics::{self, Judgments};
 use crate::eval::report::{Latency, RerankTally};
 use crate::eval::stratum::{self, PairedShares, STRATUM_MIN_N, StratumRow};
@@ -231,6 +232,21 @@ pub fn summarize(
     }
 }
 
+/// The rows of one paired scoring pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedTables {
+    pub rows: Vec<PairedRow>,
+    pub strata: Vec<StratumRow>,
+    pub gain_shares: Vec<PairedShares>,
+}
+
+/// The same lists scored on `max(note grade, best chunk grade)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkAware {
+    pub tables: PairedTables,
+    pub tally: ChunkTally,
+}
+
 /// The paired comparison: one row per target and split, plus what defined
 /// arm B and whether latency gated the verdict.
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +267,8 @@ pub struct PairedReport {
     pub strata: Vec<StratumRow>,
     /// Each target's nDCG split by note type, per split and arm.
     pub gain_shares: Vec<PairedShares>,
+    /// `None` unless the run asked for the chunk-aware metric.
+    pub chunk_aware: Option<ChunkAware>,
 }
 
 /// One table line, unterminated: the stratum rows share the paired table's
@@ -270,6 +288,25 @@ fn render_row(r: &PairedRow) -> String {
         ms(&r.latency_a),
         ms(&r.latency_b),
         r.verdict.label(),
+    )
+}
+
+/// The column header of the paired table.
+fn render_header() -> String {
+    format!(
+        "{:<22} {:<8} {:>7} {:>7} {:>8} {:>19} {:>4} {:>12} {:>9} {:>9}   {}\n{}\n",
+        "target",
+        "split",
+        "nDCG A",
+        "nDCG B",
+        "delta",
+        "95% CI",
+        "n",
+        "MDD",
+        "p95 A",
+        "p95 B",
+        "verdict",
+        "-".repeat(126)
     )
 }
 
@@ -305,11 +342,7 @@ impl PairedReport {
             }
         }
         o.push_str("  the ship decision reads the confirm rows; tune rows are for picking settings\n\n");
-        o.push_str(&format!(
-            "{:<22} {:<8} {:>7} {:>7} {:>8} {:>19} {:>4} {:>12} {:>9} {:>9}   {}\n",
-            "target", "split", "nDCG A", "nDCG B", "delta", "95% CI", "n", "MDD", "p95 A", "p95 B", "verdict"
-        ));
-        o.push_str(&format!("{}\n", "-".repeat(126)));
+        o.push_str(&render_header());
         for r in &self.rows {
             o.push_str(&format!("{}\n", render_row(r)));
         }
@@ -333,6 +366,19 @@ impl PairedReport {
                 })
                 .collect();
             o.push_str(&stratum::render_shares(&label("target", "split", "arm"), &rows));
+        }
+        if let Some(c) = &self.chunk_aware {
+            o.push_str(&format!(
+                "\npaired chunk-aware nDCG (same lists, grade = max(note text, best stored chunk))\n  {}\n\n",
+                c.tally.line()
+            ));
+            o.push_str(&render_header());
+            for r in &c.tables.rows {
+                o.push_str(&format!("{}\n", render_row(r)));
+            }
+            for s in &c.tables.strata {
+                o.push_str(&format!("{}   stratum {}\n", render_row(&s.row), s.stratum));
+            }
         }
         o
     }

@@ -102,6 +102,25 @@ pub enum EvalTarget {
     Answerability,
 }
 
+/// `--metric`, as `oracle::eval::Metric`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[clap(rename_all = "kebab-case")]
+pub enum EvalMetric {
+    /// The judge's grade of each note's summary and claims.
+    Ndcg,
+    /// Also the best grade over the note's stored transcript chunks.
+    ChunkAware,
+}
+
+impl From<EvalMetric> for oracle::eval::Metric {
+    fn from(m: EvalMetric) -> Self {
+        match m {
+            EvalMetric::Ndcg => Self::Ndcg,
+            EvalMetric::ChunkAware => Self::ChunkAware,
+        }
+    }
+}
+
 /// clyde binary the query miner runs (resolved on `PATH`).
 const CLYDE_BINARY: &str = "clyde";
 
@@ -148,9 +167,14 @@ pub struct EvalArgs {
     /// it, latency is reported but does not gate the verdict
     #[arg(long, value_name = "MS")]
     pub latency_budget_ms: Option<u64>,
+    /// Grades the paired table is scored on. chunk-aware adds a second table for
+    /// the configured pipeline, where a note also earns the best grade of its
+    /// stored transcript chunks; it needs an arm B
+    #[arg(long, value_enum, ignore_case = true, default_value = "ndcg")]
+    pub metric: EvalMetric,
     /// Mine the `knowledge_search` queries of every personal-scope session in
     /// clyde's catalog into a query set at this path, and measure nothing
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["target", "emit_calibration", "report", "rebuild_cache", "compare_db", "compare_config", "latency_budget_ms"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["target", "emit_calibration", "report", "rebuild_cache", "compare_db", "compare_config", "latency_budget_ms", "metric"])]
     pub mine_queries: Option<PathBuf>,
 }
 
@@ -182,6 +206,7 @@ impl From<&EvalArgs> for oracle::eval::EvalOpts {
             compare_db: a.compare_db.as_ref().map(vault::paths::expand_tilde),
             compare_config: a.compare_config.as_ref().map(vault::paths::expand_tilde),
             latency_budget_ms: a.latency_budget_ms,
+            metric: a.metric.into(),
         }
     }
 }
@@ -255,6 +280,9 @@ impl OracleCli {
                 let opts = oracle::eval::EvalOpts::from(&a);
                 if opts.latency_budget_ms.is_some() && !opts.is_paired() {
                     eyre::bail!("--latency-budget-ms needs --compare-db or --compare-config");
+                }
+                if a.metric == EvalMetric::ChunkAware && !opts.is_paired() {
+                    eyre::bail!("--metric chunk-aware needs --compare-db or --compare-config");
                 }
                 if a.target == EvalTarget::Answerability {
                     if opts.is_paired() {

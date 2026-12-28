@@ -27,23 +27,37 @@ fn parse_score_reads_bare_integer() {
     assert_eq!(parse_score("0\n").expect("ok"), 0);
 }
 
+/// Inverts `parse_score_reads_first_integer_amid_prose`: a refusal or a
+/// comment on the note can hold any number, and it was stored as a grade.
 #[test]
-fn parse_score_reads_first_integer_amid_prose() {
-    assert_eq!(parse_score("Score: 3").expect("ok"), 3);
-    assert_eq!(parse_score("the relevance is 2 out of 3").expect("ok"), 2);
-    assert_eq!(parse_score("3/3").expect("ok"), 3);
+fn an_integer_inside_prose_is_not_a_grade() {
+    for reply in [
+        "This is a 2024 paper on another topic.",
+        "The relevance is 2 out of 3",
+        "Score: 3",
+        "3/3",
+        "no number here",
+        "",
+    ] {
+        let err = parse_score(reply).expect_err(reply);
+        assert!(format!("{err}").contains("not one grade"), "{err}");
+    }
+}
+
+/// Inverts `parse_score_clamps_out_of_range`: 7 is not on the scale.
+#[test]
+fn a_number_off_the_scale_is_not_a_grade() {
+    for reply in ["7", "256", "-1"] {
+        assert!(parse_score(reply).is_err(), "{reply:?}");
+    }
 }
 
 #[test]
-fn parse_score_clamps_out_of_range() {
-    assert_eq!(parse_score("7").expect("ok"), MAX_SCORE);
-    assert_eq!(parse_score("256").expect("ok"), MAX_SCORE);
-}
-
-#[test]
-fn parse_score_errors_without_integer() {
-    let err = parse_score("no number here").expect_err("must error");
-    assert!(format!("{err}").contains("no integer score"));
+fn a_grade_on_its_own_line_counts_unless_another_line_disagrees() {
+    assert_eq!(parse_score("2\n\nThe note covers 40 cases.").expect("leads"), 2);
+    assert_eq!(parse_score("Let me reconsider.\n\n1").expect("closes"), 1);
+    assert_eq!(parse_score("1\nOn reflection:\n1").expect("agrees"), 1);
+    assert!(parse_score("1\nOn reflection:\n2").is_err());
 }
 
 #[test]

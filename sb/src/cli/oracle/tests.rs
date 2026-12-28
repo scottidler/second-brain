@@ -168,6 +168,16 @@ fn compare_flags_define_arm_b_and_reach_the_eval_opts() {
 }
 
 #[test]
+fn metric_defaults_to_ndcg_and_takes_chunk_aware_in_any_case() {
+    use oracle::eval::{EvalOpts, Metric};
+    let metric = |argv: &[&str]| EvalOpts::from(&parse_eval(argv).unwrap()).metric;
+    assert_eq!(metric(&[]), Metric::Ndcg);
+    assert_eq!(metric(&["--metric", "Chunk-Aware"]), Metric::ChunkAware);
+    assert!(parse_eval(&["--metric", "recall"]).is_err());
+    assert!(parse_eval(&["--metric", "chunk-aware", "--mine-queries", "/q.yml"]).is_err());
+}
+
+#[test]
 fn compare_flags_conflict_with_calibration_and_mining() {
     assert!(parse_eval(&["--compare-config", "/b.yml", "--emit-calibration", "/c.yml"]).is_err());
     assert!(parse_eval(&["--compare-db", "/b.db", "--emit-calibration", "/c.yml"]).is_err());
