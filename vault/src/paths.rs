@@ -297,6 +297,15 @@ pub fn borg_signal_bootstrap_marker() -> PathBuf {
         .join("signal-bootstrap.json")
 }
 
+/// borg's record of the Signal messages it could not read, which `sb doctor`
+/// reports. Beside [`borg_signal_bootstrap_marker`], for the same reason.
+pub fn borg_signal_unread() -> PathBuf {
+    xdg_data_dir()
+        .expect("xdg_data_dir() returned None (set HOME or XDG_DATA_HOME)")
+        .join("sb/borg")
+        .join("signal-unread.json")
+}
+
 /// Default root for borg's per-trace staging directories, under the
 /// `sb/borg/` data namespace. Each ingest's staged artifacts (`fetched.html`,
 /// `transcript.md`, `distilled.yml`) live at `<this>/<trace_id>/`. borg's

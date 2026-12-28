@@ -94,7 +94,7 @@ pub use client::{
 };
 pub use server::{AppState, ServerHandle, ServerStartup, SubsystemStatus, build_router, serve_init};
 pub use service::{DaemonOutcome, daemon};
-pub use signal::{SignalProbe, probe_signal};
+pub use signal::{DropSender, SignalProbe, UNREAD_RETENTION, UnreadMessage, probe_signal, unread_signal_messages};
 pub use telegram::probe_telegram;
 
 /// Outcome of `borg::hotkey`. sb prints the user-facing summary for each

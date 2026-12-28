@@ -22,7 +22,10 @@ use crate::types::{ContentKind, IngestMethod};
 use vault::receipts::FailureStage;
 
 use eyre::Result;
-use signal_rs::{AttachmentPointer, Client, Envelope, OpenError, ReceiveError, Recipient, SyncMessage};
+pub use signal_rs::DropSender;
+use signal_rs::{
+    AttachmentPointer, Client, DroppedEnvelope, Envelope, OpenError, ReceiveError, Recipient, SyncMessage,
+};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +34,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 mod bootstrap;
+mod drops;
+
+pub use drops::{RETENTION as UNREAD_RETENTION, UnreadMessage};
 
 #[cfg(test)]
 mod tests;
@@ -758,6 +764,30 @@ pub enum SignalProbe {
     StatusFailed(String),
 }
 
+/// The Signal messages the daemon could not read in the last
+/// [`UNREAD_RETENTION`], for `sb doctor`.
+pub fn unread_signal_messages() -> Result<Vec<UnreadMessage>> {
+    drops::read(&vault::paths::borg_signal_unread(), now_ms())
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// Everything reported so far, without waiting.
+fn drain_dropped(rx: &mut broadcast::Receiver<DroppedEnvelope>) -> Vec<DroppedEnvelope> {
+    let mut dropped = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(envelope) => dropped.push(envelope),
+            Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                log::warn!("signal: {n} unreadable messages were not recorded (channel lagged)");
+            }
+            Err(_) => return dropped,
+        }
+    }
+}
+
 /// Live `Client::open` + `status()` probe of a Signal state directory, for
 /// `sb doctor`.
 ///
@@ -853,6 +883,7 @@ pub async fn run(
     ));
 
     let marker_path = vault::paths::borg_signal_bootstrap_marker();
+    let mut drop_log = drops::DropLog::open(vault::paths::borg_signal_unread(), now_ms());
     let mut bootstrap_attempted = false;
     let mut backoff = ExponentialBackoff::reconnect();
 
@@ -898,6 +929,7 @@ pub async fn run(
         };
 
         let mut rx = client.receive();
+        let mut dropped_rx = client.dropped();
         let ctx_template = DispatchEnv {
             config: Arc::clone(&config),
             client: Arc::clone(&client),
@@ -942,6 +974,13 @@ pub async fn run(
                         log::error!("signal: rate gate is paused; ingest stays paused until daemon restart");
                     }
                 }
+                first = dropped_rx.recv() => {
+                    // A connect redelivers every unreadable message at once;
+                    // one write covers the batch.
+                    let mut dropped: Vec<_> = first.into_iter().collect();
+                    dropped.extend(drain_dropped(&mut dropped_rx));
+                    drop_log.record(dropped, now_ms());
+                }
                 res = &mut loop_fut => {
                     match res {
                         Ok(()) => {
@@ -961,6 +1000,8 @@ pub async fn run(
                 }
             }
         }
+
+        drop_log.record(drain_dropped(&mut dropped_rx), now_ms());
 
         if deauthorized {
             // Fail-closed: bail out of the transport so the operator notices

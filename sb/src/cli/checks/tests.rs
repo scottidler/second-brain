@@ -1,14 +1,5 @@
 use super::*;
 
-fn make_signal(host: &str) -> SignalConfig {
-    SignalConfig {
-        allowed_senders: vec![],
-        notification_recipient: None,
-        host: host.to_string(),
-        notetoself_rate_threshold_per_hour: 100,
-    }
-}
-
 fn make_telegram(token: &str, host: Option<&str>) -> TelegramConfig {
     TelegramConfig {
         bot_token: token.to_string(),
@@ -16,31 +7,6 @@ fn make_telegram(token: &str, host: Option<&str>) -> TelegramConfig {
         notification_chat_id: None,
         host: host.map(str::to_string),
     }
-}
-
-#[test]
-fn signal_findings_host_mismatch_short_circuits() {
-    let sg = make_signal("definitely-not-this-host-abc-xyz");
-    let findings = signal_findings_for(&sg);
-    assert_eq!(findings.len(), 1, "host mismatch must short-circuit");
-    assert_eq!(findings[0].severity, Severity::Info);
-    assert!(findings[0].message.contains("does not run Signal ingest"));
-}
-
-#[test]
-fn signal_findings_empty_host_is_error() {
-    let sg = make_signal("");
-    let findings = signal_findings_for(&sg);
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].severity, Severity::Error);
-}
-
-#[test]
-fn signal_state_dir_missing_is_error() {
-    let findings = state_dir_findings(Path::new("/nonexistent-signal-state-dir-xyz"));
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].severity, Severity::Error);
-    assert!(findings[0].message.contains("does not exist"));
 }
 
 #[test]
@@ -86,17 +52,17 @@ fn telegram_findings_empty_token_is_error() {
     );
 }
 
-mod drift {
+pub(super) mod drift {
     use super::super::*;
     use serial_test::serial;
 
-    pub(super) struct EnvGuard {
+    pub(in crate::cli::checks) struct EnvGuard {
         key: &'static str,
         original: Option<std::ffi::OsString>,
     }
 
     impl EnvGuard {
-        pub(super) fn set(key: &'static str, value: &Path) -> Self {
+        pub(in crate::cli::checks) fn set(key: &'static str, value: &Path) -> Self {
             let original = std::env::var_os(key);
             // SAFETY: env mutation for path-resolution tests; restored on Drop.
             unsafe { std::env::set_var(key, value) };

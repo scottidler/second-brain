@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use borg::config::{SignalConfig, TelegramConfig};
+use borg::config::TelegramConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -121,7 +121,7 @@ pub fn all_sections() -> Vec<Section> {
         },
         Section {
             name: "signal",
-            findings: signal_findings(),
+            findings: signal::findings(),
         },
         Section {
             name: "vault",
@@ -1330,128 +1330,6 @@ fn telegram_findings_for(tg: &TelegramConfig) -> Vec<Finding> {
     findings
 }
 
-/// Signal doctor section. Host-gated like the supervisor (`is_local_host`):
-/// when the configured host differs from this machine the section
-/// short-circuits at the host comparison and skips the state_dir / link
-/// checks - the laptop is not expected to have a linked state on disk.
-fn signal_findings() -> Vec<Finding> {
-    let config = match borg::config::load_config::<borg::config::Config>(None) {
-        Ok(c) => c,
-        Err(e) => {
-            return vec![Finding::error(
-                format!("could not load borg config: {e}"),
-                "ensure ~/.config/sb/borg.yml exists (sb bootstrap)",
-            )];
-        }
-    };
-    let Some(sg) = config.signal.as_ref() else {
-        return vec![Finding::info("signal not configured (no `signal:` block in borg.yml)")];
-    };
-    signal_findings_for(sg)
-}
-
-fn signal_findings_for(sg: &SignalConfig) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if sg.host.trim().is_empty() {
-        findings.push(Finding::error(
-            "signal.host is empty",
-            "set signal.host to the exact hostname of the machine that should run Signal ingest",
-        ));
-        return findings;
-    }
-    let current = current_hostname();
-    if !current.eq_ignore_ascii_case(&sg.host) {
-        findings.push(Finding::info(format!(
-            "signal.host={:?}, hostname={current:?} (this machine does not run Signal ingest)",
-            sg.host
-        )));
-        return findings;
-    }
-
-    // state_dir is internal to borg, not a config field: the canonical
-    // path comes from vault::paths. See
-    // docs/design/2026-05-24-signal-state-dir-internalization.md.
-    let state_dir = vault::paths::borg_signal_state_dir();
-    findings.extend(state_dir_findings(&state_dir));
-
-    // Surface the signal-rs CLI presence; operators reach this check
-    // before they ever try to link, so naming the install command up
-    // front beats a cryptic "command not found" later.
-    findings.extend(signal_rs_cli_findings());
-
-    // Live open + status probe, run on an isolated thread inside borg
-    // (signal-rs futures are !Send) so sb's doctor carries no signal-rs
-    // dependency.
-    match borg::probe_signal(&state_dir) {
-        Ok(borg::SignalProbe::Linked {
-            account,
-            device_id,
-            linked_devices,
-            bootstrapped,
-        }) => {
-            findings.push(Finding::ok(format!(
-                "linked as account={account} device_id={device_id} linked_devices={linked_devices}"
-            )));
-            if !bootstrapped {
-                findings.push(Finding::warn(
-                    "linked but the phone->device sync session is not yet established - Note-to-Self will NOT be ingested until borg sends once",
-                    format!(
-                        "normally auto-fixed on borg (re)start; if it persists, run: signal-rs send --to self --state-dir {} \"ping\"",
-                        state_dir.display()
-                    ),
-                ));
-            }
-        }
-        Ok(borg::SignalProbe::NotLinked) => findings.push(Finding::error(
-            format!("state_dir {} is not linked", state_dir.display()),
-            format!("signal-rs link --name borg --state-dir {}", state_dir.display()),
-        )),
-        Ok(borg::SignalProbe::PartiallyLinked) => findings.push(Finding::error(
-            format!("state_dir {} is partially linked", state_dir.display()),
-            format!(
-                "re-run signal-rs link --name borg --state-dir {} to resume",
-                state_dir.display()
-            ),
-        )),
-        Ok(borg::SignalProbe::Deauthorized) => findings.push(Finding::error(
-            format!("state_dir {} is deauthorized", state_dir.display()),
-            format!(
-                "re-run signal-rs link --name borg --state-dir {} after re-authorizing on the primary phone",
-                state_dir.display()
-            ),
-        )),
-        Ok(borg::SignalProbe::OpenFailed(msg)) => findings.push(Finding::error(
-            format!("Client::open failed: {msg}"),
-            "inspect the signal-rs state directory; corruption usually requires re-linking",
-        )),
-        Ok(borg::SignalProbe::StatusFailed(msg)) => findings.push(Finding::warn(
-            format!("status() failed (open succeeded): {msg}"),
-            "transient; re-run `sb doctor` after the network stabilises",
-        )),
-        Err(e) => findings.push(Finding::error(
-            format!("signal probe runtime failed: {e}"),
-            "rebuild sb (this is a build-time runtime error, not a config issue)",
-        )),
-    }
-    findings
-}
-
-fn state_dir_findings(state_dir: &Path) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if !state_dir.exists() {
-        findings.push(Finding::error(
-            format!("state_dir {} does not exist", state_dir.display()),
-            format!(
-                "create it or run `signal-rs link --name borg --state-dir {}` to provision it",
-                state_dir.display()
-            ),
-        ));
-        return findings;
-    }
-    findings.push(Finding::ok(format!("state_dir exists at {}", state_dir.display())));
-    findings
-}
-
 /// This machine's hostname for doctor host-parity messages, resolved through
 /// borg (the single hostname-reading site) so sb carries no `hostname` dep.
 fn current_hostname() -> String {
@@ -1461,6 +1339,7 @@ fn current_hostname() -> String {
 mod cpu;
 mod eval;
 mod fabric_patterns;
+mod signal;
 mod stop_timeout;
 #[cfg(test)]
 mod tests;
