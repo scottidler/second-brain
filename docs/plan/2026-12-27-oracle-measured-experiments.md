@@ -2,7 +2,7 @@
 
 **Author:** Scott Idler (via agent)
 **Date:** 2026-12-27
-**Status:** In Review
+**Status:** Implemented
 **Review Passes Completed:** 5/5 (draft; correctness: two acceptance commands replaced after running them, the session claim verdict moved to the grown set, arm composition stated; clarity: operator steps named, serve-log columns defined; edge cases: equal and empty dates, outdated chains, tombstones on every retrieval path; excellence: voice and cross-doc consistency) + panel round 1 folded in (7 must-fix, 9 cheap-win, 3 defer; 0 open, 0 disputed). Round 1 was a single-reviewer round: the Architect seat answered, the Staff Engineer seat hit its 10-minute clock and returned no review. Synthesis: `~/.cache/review-panel/runs/ef235e59/synthesis.md`.
 
 ## Summary
