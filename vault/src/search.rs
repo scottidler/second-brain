@@ -418,6 +418,18 @@ pub enum SearchError {
     LegacyOracleDb { legacy: PathBuf, new: PathBuf },
 }
 
+/// The index inside [`SearchIndex::read_snapshot`]. Only that function makes
+/// one, so taking it as an argument means the reads share one state.
+pub struct ReadSnapshot<'a>(&'a SearchIndex);
+
+impl std::ops::Deref for ReadSnapshot<'_> {
+    type Target = SearchIndex;
+
+    fn deref(&self) -> &SearchIndex {
+        self.0
+    }
+}
+
 impl SearchIndex {
     /// Open (or create) the search index at the given path
     pub fn open(db_path: &Path) -> Result<Self> {
@@ -472,9 +484,9 @@ impl SearchIndex {
     /// connection's commit is seen by all of them or by none. `f` must neither
     /// write nor open a transaction. Keep inference out of it: an open snapshot
     /// stops the WAL from being checkpointed past it.
-    pub fn read_snapshot<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&ReadSnapshot<'_>) -> T) -> Result<T> {
         let tx = self.conn.unchecked_transaction()?;
-        let out = f();
+        let out = f(&ReadSnapshot(self));
         tx.finish()?;
         Ok(out)
     }

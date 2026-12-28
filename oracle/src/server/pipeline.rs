@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use vault::search::{EmbeddingKind, NoteRow, Reranker, SearchIndex, VectorHit, fts_natural_query};
+use vault::search::{EmbeddingKind, NoteRow, ReadSnapshot, Reranker, SearchIndex, VectorHit, fts_natural_query};
 
 mod extra;
 use extra::{ExtraCandidates, RerankInput};
@@ -198,7 +198,7 @@ fn retrieval_depth(configured: u32, limit: u32) -> u32 {
 
 impl OracleMcpServer {
     /// `paths` without the notes merged away since the list was read.
-    fn drop_tombstones(db: &SearchIndex, mut paths: Vec<String>) -> Result<Vec<String>, McpError> {
+    fn drop_tombstones(db: &ReadSnapshot<'_>, mut paths: Vec<String>) -> Result<Vec<String>, McpError> {
         let tombstones = db.tombstones_among(&paths).map_err(Self::err)?;
         paths.retain(|path| !tombstones.contains(path));
         Ok(paths)
@@ -207,7 +207,7 @@ impl OracleMcpServer {
     /// [`Self::resolve_note_paths`] for search results: the retrievers leave
     /// merge tombstones out, and a note can become one before it is resolved.
     fn resolve_live_paths(db: &SearchIndex, paths: Vec<String>) -> Result<Vec<NoteRow>, McpError> {
-        db.read_snapshot(|| {
+        db.read_snapshot(|db| {
             let live = Self::drop_tombstones(db, paths)?;
             Self::resolve_note_paths(db, live.iter().map(String::as_str))
         })
@@ -417,21 +417,20 @@ impl OracleMcpServer {
         edge_kinds: Option<&[String]>,
         min_edge_weight: f32,
     ) -> Result<Vec<NoteRow>, McpError> {
-        match mode {
-            SearchMode::Bm25 => db
-                .search(
-                    &fts_natural_query(query),
-                    tags,
-                    tags_all,
-                    note_type,
-                    status,
-                    Some(limit),
-                )
-                .map_err(Self::err),
-            SearchMode::Vector => {
-                let paths = self.vector_paths(db, query, tags, tags_all, note_type, status, limit)?;
-                Self::resolve_live_paths(db, paths)
+        let paths = match mode {
+            SearchMode::Bm25 => {
+                return db
+                    .search(
+                        &fts_natural_query(query),
+                        tags,
+                        tags_all,
+                        note_type,
+                        status,
+                        Some(limit),
+                    )
+                    .map_err(Self::err);
             }
+            SearchMode::Vector => self.vector_paths(db, query, tags, tags_all, note_type, status, limit)?,
             SearchMode::Hybrid => {
                 let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
                 let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type.as_slice(), status, depth)?;
@@ -441,7 +440,7 @@ impl OracleMcpServer {
                     vault::search::RRF_K,
                     limit as usize,
                 );
-                Self::resolve_live_paths(db, fused.into_iter().map(|h| h.note_path).collect())
+                fused.into_iter().map(|h| h.note_path).collect()
             }
             SearchMode::Graph | SearchMode::GraphHybrid => self.graph_dispatch(
                 db,
@@ -455,8 +454,11 @@ impl OracleMcpServer {
                 edge_kinds,
                 min_edge_weight,
                 matches!(mode, SearchMode::GraphHybrid),
-            ),
-        }
+            )?,
+        };
+        // Every mode that ranks paths resolves them here, so none can skip the
+        // tombstone check.
+        Self::resolve_live_paths(db, paths)
     }
 
     /// Graph-expansion retrieval shared by `mode=graph` and
@@ -486,7 +488,7 @@ impl OracleMcpServer {
         edge_kinds: Option<&[String]>,
         min_weight: f32,
         include_base_lists: bool,
-    ) -> Result<Vec<NoteRow>, McpError> {
+    ) -> Result<Vec<String>, McpError> {
         let depth = retrieval_depth(vault::search::K_RRF_INPUT, limit);
         let bm25_paths = self.bm25_paths(db, query, tags, tags_all, note_type.as_slice(), status, depth)?;
         let vec_paths = self.vector_paths(db, query, tags, tags_all, note_type, status, depth)?;
@@ -521,7 +523,7 @@ impl OracleMcpServer {
         } else {
             vault::search::reciprocal_rank_fusion(&[&seed_paths, &graph_paths], vault::search::RRF_K, limit as usize)
         };
-        Self::resolve_live_paths(db, fused.into_iter().map(|h| h.note_path).collect())
+        Ok(fused.into_iter().map(|h| h.note_path).collect())
     }
 
     /// Run the operator-configured pipeline (`self.config.retrieval`). The
@@ -747,7 +749,7 @@ impl OracleMcpServer {
         // no stage below sees another state of the index than the one before.
         let candidates = reranked.paths;
         let (rows, outdated_by) = db
-            .read_snapshot(|| -> Result<_, McpError> {
+            .read_snapshot(|db| -> Result<_, McpError> {
                 let live = Self::drop_tombstones(db, candidates)?;
 
                 // Stage 5 - exclude filters: drop stub (quality=low) and
@@ -760,6 +762,11 @@ impl OracleMcpServer {
                 if cfg.outdated.enabled {
                     outdated_by = db.outdated_among(&kept_paths).map_err(Self::err)?;
                     drop_replaced(&mut kept_paths, &mut outdated_by);
+                    // A replacement merged away since the flag was set is no
+                    // note to send the caller to.
+                    let replacements: Vec<String> = outdated_by.values().cloned().collect();
+                    let merged = db.tombstones_among(&replacements).map_err(Self::err)?;
+                    outdated_by.retain(|_, by| !merged.contains(by));
                 }
 
                 // Stage 6 - truncate to `limit`, resolve to NoteRows in rank order.

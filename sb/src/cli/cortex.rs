@@ -608,8 +608,21 @@ impl From<SummarizeArgs> for opts::SummarizeOpts {
 }
 
 impl CortexCli {
+    /// `daemon --stop` and `--status` load a config whose zero interval would
+    /// panic the daemon, so a broken daemon can still be looked at and stopped.
+    fn load_config(&self) -> Result<cortex::config::Config> {
+        let path = self.config.as_ref();
+        match &self.command {
+            Command::Daemon(d) if (d.stop || d.status) && !d.install && !d.uninstall => {
+                cortex::config::Config::load_without_interval_check(path)
+            }
+            _ => cortex::config::Config::load(path),
+        }
+        .context("failed to load configuration")
+    }
+
     pub async fn run(self) -> Result<()> {
-        let config = cortex::config::Config::load(self.config.as_ref()).context("failed to load configuration")?;
+        let config = self.load_config()?;
         // Resolve the vault root lazily-ish: only the daemon verbs that DON'T
         // touch the vault (status/stop/uninstall) get the CWD fallback. `--start`
         // watches the vault and `--install` bakes the root into the systemd unit

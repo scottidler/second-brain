@@ -377,3 +377,48 @@ fn oracles_own_files_are_no_strays_and_anything_else_is() {
     );
     assert!(warned.iter().all(|f| f.severity == Severity::Warn));
 }
+
+/// The config section names a zero interval, and the stop budget is still
+/// checked against that file.
+#[test]
+#[serial_test::serial(env_xdg)]
+fn a_zero_cortex_interval_is_an_error_and_hides_no_other() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _guard = drift::EnvGuard::set("XDG_CONFIG_HOME", tmp.path());
+    std::fs::create_dir(tmp.path().join("sb")).expect("mkdir");
+    let write = |yaml: &str| std::fs::write(vault::paths::cortex_config(), yaml).expect("write");
+    let errors = |findings: Vec<Finding>, about: &str| -> Vec<String> {
+        findings
+            .into_iter()
+            .filter(|f| f.severity == Severity::Error && f.message.contains(about))
+            .map(|f| f.message)
+            .collect()
+    };
+
+    write("daemon:\n  poll-interval: 0\n  stop-timeout-secs: 100\n");
+    let config = errors(config_findings(), "cortex");
+    assert_eq!(config.len(), 1, "{config:?}");
+    assert!(
+        config[0].contains("daemon.poll-interval must be at least 1"),
+        "{config:?}"
+    );
+    let budget = errors(stop_timeout::findings(), "cortex stop budget");
+    assert_eq!(budget.len(), 1, "{budget:?}");
+
+    write("daemon:\n  poll-interval: 1\n");
+    assert!(errors(config_findings(), "cortex").is_empty());
+    assert!(errors(stop_timeout::findings(), "cortex stop budget").is_empty());
+}
+
+#[test]
+#[serial_test::serial(env_xdg)]
+fn the_data_dir_section_reports_a_stray_oracle_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _guard = drift::EnvGuard::set("XDG_DATA_HOME", tmp.path());
+    let dir = tmp.path().join("sb/oracle");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("oracle.db.bak"), "").expect("write");
+    let messages: Vec<String> = data_dir_findings().into_iter().map(|f| f.message).collect();
+    let stray = "stray backup in oracle dir: oracle.db.bak".to_string();
+    assert!(messages.contains(&stray), "{messages:?}");
+}

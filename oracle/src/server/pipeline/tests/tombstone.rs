@@ -179,9 +179,21 @@ fn a_note_merged_during_the_rerank_leaves_the_page_whole() {
             .run_configured_pipeline_traced(&guard, "zebra", None, false, None, None, limit)
             .expect("pipeline");
         assert_eq!(run.rerank, RerankRun::Ran);
+        assert!(run.outdated_by.is_empty(), "names a merged note: {:?}", run.outdated_by);
         run.rows.into_iter().map(|r| r.path).collect::<Vec<_>>()
     };
     assert_eq!(served(10, false), [LIVE]);
     assert_eq!(served(1, false), [LIVE], "DEAD ranks first, by path");
     assert_eq!(served(10, true), [LIVE], "the replacement is no candidate any more");
+}
+
+/// Every explicit mode but bm25 ends in this one call, so the vector mode is
+/// covered by it too: no test can land a merge between its scan and this read.
+#[test]
+fn a_ranked_list_resolves_without_its_merged_notes() {
+    let db = index();
+    let list = [DEAD, LIVE, DEAD_NEIGHBOR, LIVE_NEIGHBOR].map(String::from).to_vec();
+    let rows = OracleMcpServer::resolve_live_paths(&db, list).expect("resolve");
+    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, [LIVE, LIVE_NEIGHBOR]);
 }

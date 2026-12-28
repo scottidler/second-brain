@@ -7,10 +7,11 @@ use super::Finding;
 /// The stop-timeout doctor checks: the cortex stop budget against the
 /// per-call timeouts (the check `sb cortex daemon --install` refuses on), and
 /// the user manager's own stop deadline against the cortex budget. A config
-/// that does not load is reported by the config section, not here. The
+/// that does not parse is reported by the config section, not here; one that
+/// only has a zero daemon interval is still checked. The
 /// user-manager read only applies on a host that has cortex.service installed.
 pub(super) fn findings() -> Vec<Finding> {
-    let cfg = match cortex::config::Config::load_service_config(&vault::paths::cortex_config()) {
+    let cfg = match cortex::config::Config::load_without_interval_check(None) {
         Ok(cfg) => cfg,
         Err(_) => return Vec::new(),
     };

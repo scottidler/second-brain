@@ -217,7 +217,7 @@ fn a_read_snapshot_sees_no_commit_of_another_connection() {
     let list = [LIVE.to_string()];
     let count = || index.tombstones_among(&list).expect("read").len();
     let seen = index
-        .read_snapshot(|| {
+        .read_snapshot(|_| {
             let before = count();
             other.set_test_superseded_by(LIVE, "survivor").expect("merge");
             (before, count())

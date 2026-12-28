@@ -195,3 +195,54 @@ fn topics_k_and_seed_require_train_and_clear_conflicts_with_train() {
     let json = TopicsHarness::try_parse_from(["sb", "--format", "JSON"]).unwrap();
     assert_eq!(json.topics.format, Some(crate::cli::output::Format::Json));
 }
+
+#[derive(Parser)]
+struct CortexHarness {
+    #[command(flatten)]
+    cortex: CortexCli,
+}
+
+/// A zero interval panics the daemon, so every command refuses it except the
+/// two that look at or stop a daemon already running.
+#[test]
+fn only_daemon_stop_and_status_load_a_zero_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cortex.yml");
+    std::fs::write(&path, "daemon:\n  poll-interval: 0\n").unwrap();
+    let load = |args: &[&str]| {
+        let argv = ["sb", "--config", path.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied());
+        let Ok(harness) = CortexHarness::try_parse_from(argv) else {
+            panic!("must parse: {args:?}");
+        };
+        harness.cortex.load_config()
+    };
+    for args in [["daemon", "--stop"], ["daemon", "--status"]] {
+        assert_eq!(load(&args).unwrap().daemon.poll_interval, 0, "{args:?}");
+    }
+    for args in [
+        &["daemon"][..],
+        &["daemon", "--start"],
+        &["daemon", "--install"],
+        &["daemon", "--uninstall"],
+        &["daemon", "--install", "--status"],
+        &["lint"],
+    ] {
+        let message = format!("{:#}", load(args).expect_err("a zero interval"));
+        assert!(message.contains("daemon.poll-interval must be at least 1"), "{message}");
+    }
+}
+
+/// The two still refuse a file that does not parse.
+#[test]
+fn daemon_status_refuses_a_config_that_does_not_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cortex.yml");
+    std::fs::write(&path, "daemon: [\n").unwrap();
+    let argv = ["sb", "--config", path.to_str().unwrap(), "daemon", "--status"];
+    let Ok(harness) = CortexHarness::try_parse_from(argv) else {
+        panic!("must parse");
+    };
+    assert!(harness.cortex.load_config().is_err());
+}

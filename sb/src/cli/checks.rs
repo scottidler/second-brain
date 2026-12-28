@@ -313,7 +313,7 @@ fn config_findings() -> Vec<Finding> {
 
     let mut findings = vec![
         parse_typed::<borg::config::Config>("borg", &borg_path),
-        parse_typed::<cortex::config::Config>("cortex", &cortex_path),
+        cortex_config_finding(&cortex_path),
         parse_typed::<oracle::Config>("oracle", &oracle_path),
     ];
 
@@ -372,6 +372,21 @@ fn parse_typed<T: serde::de::DeserializeOwned>(name: &str, path: &std::path::Pat
                 "open {} and fix the YAML (or sb bootstrap to restore the template)",
                 path.display()
             ),
+        ),
+    }
+}
+
+/// The cortex config through the loader the daemon uses, so what the daemon
+/// refuses (a zero interval) is an error here too.
+fn cortex_config_finding(path: &Path) -> Finding {
+    if !path.exists() {
+        return parse_typed::<cortex::config::Config>("cortex", path);
+    }
+    match cortex::config::Config::load_service_config(path) {
+        Ok(_) => Finding::ok(format!("cortex: {} (loads as the daemon loads it)", path.display())),
+        Err(e) => Finding::error(
+            format!("cortex: {e:#}"),
+            format!("fix {} (or sb bootstrap to restore the template)", path.display()),
         ),
     }
 }
@@ -969,7 +984,7 @@ fn schema_docs_findings() -> Vec<Finding> {
         Ok(c) => c,
         Err(e) => {
             return vec![Finding::warn(
-                format!("could not load cortex config for the schema-doc check: {e}"),
+                format!("could not load cortex config for the schema-doc check: {e:#}"),
                 "sb bootstrap".to_string(),
             )];
         }
@@ -1013,7 +1028,7 @@ fn frontmatter_policy_findings() -> Vec<Finding> {
         Ok(c) => c,
         Err(e) => {
             return vec![Finding::warn(
-                format!("could not load cortex config: {e}"),
+                format!("could not load cortex config: {e:#}"),
                 "sb bootstrap".to_string(),
             )];
         }

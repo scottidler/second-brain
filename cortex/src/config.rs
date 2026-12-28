@@ -1164,7 +1164,17 @@ impl Config {
     /// 2. ~/.config/sb/cortex.yml
     /// 3. Defaults
     pub fn load(config_path: Option<&PathBuf>) -> Result<Self> {
-        let mut config = Self::load_inner(config_path)?;
+        Self::load_with(config_path, Self::load_from_file)
+    }
+
+    /// [`Self::load`] without the refusal of a zero daemon interval, for callers
+    /// that build none of the intervals and must still work on such a file.
+    pub fn load_without_interval_check(config_path: Option<&PathBuf>) -> Result<Self> {
+        Self::load_with(config_path, Self::parse_file)
+    }
+
+    fn load_with(config_path: Option<&PathBuf>, read: fn(&Path) -> Result<Self>) -> Result<Self> {
+        let mut config = Self::load_inner(config_path, read)?;
         // Fabric (the third-party Go binary) reads its credential from the env
         // var named literally `ANTHROPIC_API_KEY`. `llm.api-key` is the single
         // source of truth for which var/file holds it; mirror it into
@@ -1176,9 +1186,9 @@ impl Config {
         Ok(config)
     }
 
-    fn load_inner(config_path: Option<&PathBuf>) -> Result<Self> {
+    fn load_inner(config_path: Option<&PathBuf>, read: fn(&Path) -> Result<Self>) -> Result<Self> {
         if let Some(path) = config_path {
-            return Self::load_from_file(path).context(format!("Failed to load config from {}", path.display()));
+            return read(path).context(format!("Failed to load config from {}", path.display()));
         }
 
         let primary = vault::paths::cortex_config();
@@ -1188,15 +1198,21 @@ impl Config {
             // silently fall back to defaults, so a typo'd key ran the daemon on
             // defaults with zero visible signal. A present-but-unparseable file
             // is now a hard error; only a MISSING file defaults.
-            return Self::load_from_file(&primary).context(format!("failed to load config from {}", primary.display()));
+            return read(&primary).context(format!("failed to load config from {}", primary.display()));
         }
 
         log::info!("no config file found, using defaults");
         Ok(Self::default())
     }
 
-    fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let content = fs::read_to_string(path.as_ref()).context("failed to read config file")?;
+    fn load_from_file(path: &Path) -> Result<Self> {
+        let config = Self::parse_file(path)?;
+        config.check_daemon_intervals()?;
+        Ok(config)
+    }
+
+    fn parse_file(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path).context("failed to read config file")?;
         // A lingering top-level `schema:` block silently overrides the
         // enum-derived vocabulary (`SchemaConfig::default`, built from
         // `vault::schema`) with a hand-written copy that can drift from the
@@ -1208,8 +1224,7 @@ impl Config {
             log::warn!("schema: overrides the enum-derived vocabulary; delete it unless you mean to");
         }
         let config: Self = serde_yaml::from_str(&content).context("failed to parse config file")?;
-        config.check_daemon_intervals()?;
-        log::info!("loaded config: {}", path.as_ref().display());
+        log::info!("loaded config: {}", path.display());
         Ok(config)
     }
 

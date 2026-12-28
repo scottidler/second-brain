@@ -1093,7 +1093,7 @@ Five defects the implementation audit found in the shipped code. No default chan
 
 ### 1. The outdated flags could contradict the stored judgments
 - **Finding:** a scan put its own reply in its label map even when `put_outdated_label` had kept another scan's earlier answer, and derived the flags from that map.
-- **Fix:** the last step of a scan reads the pairs and the stored labels again and swaps the flags, all in one `BEGIN IMMEDIATE`: `SearchIndex::publish_note_outdated`, `cortex/src/outdated.rs:flagged`. No reply reaches a flag except through the table. Reading the pairs again means a scan that finishes last does not undo a flag from a scan that started later.
+- **Fix:** the last step of a scan reads the pairs and the stored labels again and swaps the flags, all in one `BEGIN IMMEDIATE`: `SearchIndex::publish_note_outdated`, `cortex/src/outdated.rs:flagged`. No reply reaches a flag except through the table. Reading the pairs again means a scan that finishes last does not undo a flag from a scan that started later, as long as both use the same pattern, judge models and `min-weight`. With different settings, the scan that finishes last publishes the flags of its own settings.
 - **A clear during a scan:** it lands before or after the swap, never inside it. A scan that finishes after a clear publishes its flags. The clear does not cancel the scan.
 - **Cost:** the pair query runs under the write lock. The same join takes about 0.5 s on the live index (60 pairs, read-only `sqlite3`), once per scan. Another writer waits, inside the 5 s busy timeout.
 
@@ -1442,3 +1442,88 @@ Five defects the implementation audit found in the shipped code. No default chan
 ### Disclosures
 - **Strict `parse_score` also reaches the answerability eval.** Phase 8 made it accept only a line that is one integer from 0 to 3. `sb oracle eval` grades answerability with the same parser, so a malformed reply there is now `judge-error`. Before, it became whatever integer came first.
 - **Phase 9 did not use the decision row the plan names.** The plan makes the session-stratum confirm row decisive for Phases 7 and 9. Phase 9 was decided on flag correctness, with the all-query row as its guard, and its notes say strata decide nothing. Both the session-stratum row and the all-query row have zero variance on confirm, so the verdict stands.
+
+## Review panel fixes
+
+A review panel audited the five fixes above. It found one regression and four smaller items, fixed here.
+
+- **Doctor lost an error on a zero interval.** Its config section only parsed the file, so it showed a config the daemon refuses as good, and the stop-budget check returned nothing. The config section now uses the daemon's loader (`cortex_config_finding`), and the stop budget is checked on a file with a zero interval too.
+- **A zero interval stops every `sb cortex` command, not only the daemon.** That stays, except for `daemon --stop` and `daemon --status`, which build no interval (`Config::load_without_interval_check`). `--uninstall` still refuses.
+- **`outdated-by` could name a merged note.** The field is now left out when the replacement is a tombstone. The older note stays.
+- **Three breaks no test caught.** The vector mode had its own call to the tombstone check: every mode that ranks paths now shares one. The tombstone check now takes a `ReadSnapshot`, which only `SearchIndex::read_snapshot` makes, so calling it outside a snapshot does not compile. Doctor's call to the stray-file check has a test.
+
+```bite
+[
+  {
+    "break": "doctor does not see what the daemon refuses",
+    "file": "sb/src/cli/checks.rs",
+    "old": "cortex::config::Config::load_service_config(path)",
+    "new": "cortex::config::Config::load_without_interval_check(Some(&path.to_path_buf()))",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "a_zero_cortex_interval_is_an_error_and_hides_no_other"
+    ]
+  },
+  {
+    "break": "a zero interval hides the stop budget",
+    "file": "sb/src/cli/checks/stop_timeout.rs",
+    "old": "Config::load_without_interval_check(None)",
+    "new": "Config::load(None)",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "a_zero_cortex_interval_is_an_error_and_hides_no_other"
+    ]
+  },
+  {
+    "break": "daemon --stop and --status refuse a zero interval",
+    "file": "sb/src/cli/cortex.rs",
+    "old": "cortex::config::Config::load_without_interval_check(path)",
+    "new": "cortex::config::Config::load(path)",
+    "run": "cargo test -p sb --lib cli::cortex",
+    "tests": [
+      "only_daemon_stop_and_status_load_a_zero_interval"
+    ]
+  },
+  {
+    "break": "every command accepts a zero interval",
+    "file": "sb/src/cli/cortex.rs",
+    "old": "            _ => cortex::config::Config::load(path),",
+    "new": "            _ => cortex::config::Config::load_without_interval_check(path),",
+    "run": "cargo test -p sb --lib cli::cortex",
+    "tests": [
+      "only_daemon_stop_and_status_load_a_zero_interval"
+    ]
+  },
+  {
+    "break": "outdated-by names a merged note",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "                    outdated_by.retain(|_, by| !merged.contains(by));",
+    "new": "                    let _ = merged;",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_note_merged_during_the_rerank_leaves_the_page_whole"
+    ]
+  },
+  {
+    "break": "a ranked list resolves its tombstones",
+    "file": "oracle/src/server/pipeline.rs",
+    "old": "            let live = Self::drop_tombstones(db, paths)?;",
+    "new": "            let live = paths;",
+    "run": "cargo test -p oracle --lib pipeline",
+    "tests": [
+      "a_ranked_list_resolves_without_its_merged_notes",
+      "a_note_merged_while_a_mode_searches_is_not_served"
+    ]
+  },
+  {
+    "break": "doctor never looks for stray files",
+    "file": "sb/src/cli/checks.rs",
+    "old": "        findings.extend(stray_oracle_file_findings(dir));",
+    "new": "        let _ = dir;",
+    "run": "cargo test -p sb --lib cli::checks",
+    "tests": [
+      "the_data_dir_section_reports_a_stray_oracle_file"
+    ]
+  }
+]
+```

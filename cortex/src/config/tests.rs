@@ -17,7 +17,7 @@ fn load_inner_defaults_when_primary_config_missing() {
     let _guard = EnvGuard::set("XDG_CONFIG_HOME", tmp.path());
     // No cortex.yml written under tmp/sb/ - the primary path does not exist.
 
-    let config = Config::load_inner(None).expect("missing config must default, not error");
+    let config = Config::load(None).expect("missing config must default, not error");
     assert_eq!(config.log_level, "info", "defaulted config carries the default value");
 }
 
@@ -38,7 +38,7 @@ fn load_inner_fails_loud_on_present_but_unparseable_config() {
     // failure mode `load_from_file`'s `serde_yaml::from_str` reports.
     std::fs::write(sb_root.join("cortex.yml"), "log-level: [unterminated\n").expect("write malformed cortex.yml");
 
-    let err = Config::load_inner(None).expect_err("a present-but-unparseable config must hard-error");
+    let err = Config::load(None).expect_err("a present-but-unparseable config must hard-error");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("cortex.yml"),
@@ -55,7 +55,7 @@ fn load_inner_explicit_path_hard_errors_on_unparseable_content() {
     let path = tmp.path().join("explicit.yml");
     std::fs::write(&path, "actions: {association: {threshold: not-a-number}}\n").expect("write");
 
-    let err = Config::load_inner(Some(&path)).expect_err("unparseable explicit config must error");
+    let err = Config::load(Some(&path)).expect_err("unparseable explicit config must error");
     assert!(format!("{err:#}").contains("explicit.yml"));
 }
 
