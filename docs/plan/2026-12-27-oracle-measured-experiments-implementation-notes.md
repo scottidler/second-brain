@@ -1035,3 +1035,54 @@ configured             confirm   0.8657  0.8657  +0.0000  [+0.0000, +0.0000]   8
 ### Tests proven to fail
 
 None. This phase changes documentation only.
+
+## Phase 11: Release 2
+
+The release and the live checks are done by the operator after this commit. This phase is the documentation and config-template half only.
+
+### Design decisions
+- No verdict is `ship` (Phases 6, 7a, 7b and 8 read `hold`, Phase 9 reads `insufficient`), so no default changes.
+- The new keys are written live in the templates at their shipped defaults, as the `topics` block already is: `config/templates/oracle.yml.example`, `config/templates/cortex.yml.example`.
+- The template tests require each key to be spelled and to parse to the built-in default: `sb/src/cli/bootstrap/tests.rs:assert_template_spells`. Parsing alone would pass with a key left out.
+- The outcome is stated once, in root `CLAUDE.md`.
+
+### Deviations
+- The template tests are in `sb`, not in `oracle` and `cortex`: `sb` embeds the templates and already holds the tests that parse them.
+- `bump release` and `otto deploy` are not run here, so the phase's `sb --version` criterion is not checked by this commit.
+
+### Tradeoffs
+- Live keys vs commented examples: a live key is checked by the test. A config bootstrapped from the template keeps these values if a built-in default later changes.
+
+### Open questions
+- None.
+
+### Tests proven to fail
+
+```bite
+[
+  {
+    "break": "the oracle template ships matched-chunk rerank",
+    "file": "config/templates/oracle.yml.example",
+    "old": "    text: summary\n",
+    "new": "    text: matched\n",
+    "run": "cargo test -p sb --lib cli::bootstrap",
+    "tests": ["oracle_template_spells_the_measured_options_at_their_defaults"]
+  },
+  {
+    "break": "the cortex template lowers the candidate threshold",
+    "file": "config/templates/cortex.yml.example",
+    "old": "  min-weight: 0.85\n",
+    "new": "  min-weight: 0.80\n",
+    "run": "cargo test -p sb --lib cli::bootstrap",
+    "tests": ["cortex_template_spells_the_outdated_scan_at_its_defaults"]
+  },
+  {
+    "break": "the cortex template drops the scan cadence key",
+    "file": "config/templates/cortex.yml.example",
+    "old": "  interval-secs: 3600\n\n# `sb cortex associate`",
+    "new": "\n# `sb cortex associate`",
+    "run": "cargo test -p sb --lib cli::bootstrap",
+    "tests": ["cortex_template_spells_the_outdated_scan_at_its_defaults"]
+  }
+]
+```

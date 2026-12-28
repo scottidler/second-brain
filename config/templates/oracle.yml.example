@@ -46,7 +46,7 @@ inference:
 # graph-hybrid) overrides this entire section and runs the legacy single path.
 #
 # Stage order is fixed:
-#   query-transform → retrieve → fuse → rerank → exclude → truncate
+#   query-transform → retrieve → fuse → rerank → exclude → outdated → truncate
 # Each method/stage has an `enabled` flag — flip it on to put that methodology
 # in the pipeline. One or more retrievers may be enabled; enabled retrievers
 # fuse via (weighted) RRF.
@@ -107,6 +107,30 @@ retrieval:
     input-k: 50               # rerank the top 50 fused candidates
     latency-budget-ms: 1500   # probe budget; over this, the query keeps fused order
 
+    # What a candidate is scored on: summary (its summary, else its body) or
+    # matched (a note won by a transcript chunk is scored on that chunk).
+    # summary ships: the paired eval of matched did not clear the ship rule.
+    text: summary
+
+    # Notes the fused head lacks, added to the rerank input under the caller's
+    # filters. Nothing is added while rerank is off or keeps the fused order.
+    # mode: substitute gives them the last slots of input-k; additive scores
+    # them on top of it.
+    extra:
+      # Graph neighbors of the fused head (personalized PageRank, with the
+      # ppr-* and min-edge-weight keys of methods.graph).
+      graph:
+        enabled: false        # off: the paired eval did not clear the ship rule
+        n: 10                 # most notes proposed per query
+        mode: substitute      # substitute | additive
+        edge-kinds: [wikilink]   # empty = every kind
+      # Keyword (BM25) matches, whether or not methods.bm25 is enabled.
+      bm25:
+        enabled: false        # off: the paired eval did not clear the ship rule
+        n: 10                 # most notes proposed per query
+        mode: substitute      # substitute | additive
+        note-types: [session]    # empty = every type
+
   # --- 4. Query transform. Optional pre-retrieval rewrite. OFF by default. ---
   # Adds an LLM round-trip per query (via the on-box Fabric pattern) and can
   # poison precision. hyde = embed a hypothetical answer; multi-query = retrieve
@@ -122,6 +146,13 @@ retrieval:
   exclude:
     stub: true            # drop low-content notes (cortex quality = low)
     min-body-chars: 0     # 0 = off; >0 drops notes with shorter bodies
+
+  # --- 6. Outdated session notes, after exclude. ---
+  # Acts on the flags `sb cortex outdated` writes: a flagged note is dropped
+  # when the session that replaced it is a candidate too (even below the
+  # caller's limit), and otherwise kept with `outdated-by: <path>`.
+  outdated:
+    enabled: false        # off: the paired eval could not measure a difference
 
 # Serve log: one row per knowledge_search and per note_read that found its note,
 # from `sb oracle serve` and `sb oracle call`, read back with `sb oracle log`

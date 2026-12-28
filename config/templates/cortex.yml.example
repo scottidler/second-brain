@@ -170,6 +170,29 @@ topics:
   # `low` notes and merge tombstones are always out of scope.
   exclude-types: [entity, daily, digest, review, system, moc]
 
+# `sb cortex outdated` (docs/plan/2026-12-27-oracle-measured-experiments.md):
+# LLM judges decide which session notes a later session of the same repo
+# replaced. Only the index is written, no note is edited, and oracle ignores the
+# flags unless its `retrieval.outdated.enabled` is true. All fields optional;
+# defaults live in cortex/src/config.rs OutdatedConfig. Needs the
+# `judge-outdated` pattern (`sb bootstrap` installs it).
+outdated:
+  # Run the scan in the daemon. `sb cortex outdated` runs one either way.
+  # Off: the paired eval could not measure a difference from the flags.
+  enabled: false
+  # Lowest `semantic` edge weight that makes two session notes a candidate pair.
+  min-weight: 0.85
+  # Fabric model names. A note is flagged only when every one says outdated.
+  judge-models: [gemini-2.5-pro, claude-sonnet-5]
+  # Judge calls in flight. Gemini rate-limits the model listing fabric makes on
+  # every call, so a high number fails calls.
+  workers: 4
+  # Per-call fabric timeout (seconds). Counts toward daemon.stop-timeout-secs.
+  timeout-secs: 120
+  # Daemon cadence (seconds) when enabled. A scan with nothing new makes no
+  # judge call.
+  interval-secs: 3600
+
 # `sb cortex associate`: groups harvest session notes sharing a
 # content-derived `slug:` (borg's harvest naming, v0.12.2) and, per pairwise
 # similarity, merges same-subject sessions or cross-links distinct-but-related
@@ -239,7 +262,7 @@ daemon:
   # LARGEST per-call timeout + 30 (fabric.timeout-secs,
   # entities.fabric-timeout-secs, graph.fact-timeout-secs,
   # actions.intel.fabric-timeout-secs, actions.intel.llm-timeout-secs,
-  # tags.classifier.timeout-secs). `sb cortex daemon --install` refuses a value
+  # tags.classifier.timeout-secs, outdated.timeout-secs). `sb cortex daemon --install` refuses a value
   # below that and `sb doctor` reports it as an Error. The user manager's own
   # stop deadline (`user@<uid>.service` TimeoutStopUSec) must also be at least
   # this + 30; doctor checks that too.

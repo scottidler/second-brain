@@ -254,3 +254,60 @@ fn cortex_template_seeds_the_wikilink_stopwords() {
 fn oracle_template_parses_as_typed_config() {
     serde_yaml::from_str::<oracle::Config>(ORACLE_TEMPLATE).expect("oracle.yml.example must parse as oracle::Config");
 }
+
+/// Fail unless `template` spells out every one of `keys` under the dotted
+/// `block`. A key left out parses to its default, so parsing alone cannot tell
+/// a documented key from a missing one.
+fn assert_template_spells(template: &str, block: &str, keys: &[&str]) {
+    let root: serde_yaml::Value = serde_yaml::from_str(template).expect("template is YAML");
+    let node = block.split('.').try_fold(&root, |node, key| node.get(key));
+    for key in keys {
+        assert!(
+            node.and_then(|n| n.get(*key)).is_some(),
+            "template does not spell {block}.{key}"
+        );
+    }
+}
+
+#[test]
+fn oracle_template_spells_the_measured_options_at_their_defaults() {
+    for (block, keys) in [
+        ("retrieval.rerank", &["text"][..]),
+        ("retrieval.rerank.extra.graph", &["enabled", "n", "mode", "edge-kinds"]),
+        ("retrieval.rerank.extra.bm25", &["enabled", "n", "mode", "note-types"]),
+        ("retrieval.outdated", &["enabled"]),
+    ] {
+        assert_template_spells(ORACLE_TEMPLATE, block, keys);
+    }
+    let shipped = serde_yaml::from_str::<oracle::Config>(ORACLE_TEMPLATE)
+        .expect("parse")
+        .retrieval;
+    let built_in = oracle::Config::default().retrieval;
+    assert_eq!(shipped.rerank.text, built_in.rerank.text);
+    assert_eq!(
+        format!("{:?}", shipped.rerank.extra),
+        format!("{:?}", built_in.rerank.extra)
+    );
+    assert_eq!(format!("{:?}", shipped.outdated), format!("{:?}", built_in.outdated));
+}
+
+#[test]
+fn cortex_template_spells_the_outdated_scan_at_its_defaults() {
+    assert_template_spells(
+        CORTEX_TEMPLATE,
+        "outdated",
+        &[
+            "enabled",
+            "min-weight",
+            "judge-models",
+            "workers",
+            "timeout-secs",
+            "interval-secs",
+        ],
+    );
+    let shipped = serde_yaml::from_str::<cortex::config::Config>(CORTEX_TEMPLATE).expect("parse");
+    assert_eq!(
+        format!("{:?}", shipped.outdated),
+        format!("{:?}", cortex::config::Config::default().outdated)
+    );
+}
