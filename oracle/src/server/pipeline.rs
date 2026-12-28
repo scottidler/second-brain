@@ -911,13 +911,18 @@ impl OracleMcpServer {
         reranker: &dyn Reranker,
     ) -> Result<RerankOutcome, McpError> {
         let input_k = cfg.input_k as usize;
-        if fused_paths.len() <= 1 || input_k == 0 {
+        if input_k == 0 {
             return Ok(RerankOutcome::FailOpen(fused_paths));
         }
 
         // Cloned up front so the fail-open branches can return `fused_paths`
         // without borrow conflicts.
         let input = RerankInput::plan(&fused_paths, input_k, extras);
+        // At most one fused note and no extra joined it: nothing to reorder. A
+        // lone extra is still scored, because a fused order never holds it.
+        if fused_paths.len() <= 1 && input.scored == fused_paths {
+            return Ok(RerankOutcome::FailOpen(fused_paths));
+        }
 
         // Resolve candidate texts, truncated.
         let mut items: Vec<(String, String)> = Vec::with_capacity(input.scored.len());

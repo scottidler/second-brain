@@ -542,3 +542,127 @@ fn the_callers_filters_and_the_tombstone_rule_apply_to_bm25_extras() {
         "without filters only the tombstone stays out"
     );
 }
+
+/// Which way one rerank call went, by outcome name, and the list it returned.
+fn outcome(fused: &[String], extras: &[ExtraCandidates], cfg: &RerankConfig) -> (&'static str, Vec<String>) {
+    let (db, _) = five_note_db();
+    let run = |reranker: &dyn vault::search::Reranker| {
+        OracleMcpServer::rerank_within_budget(
+            &db,
+            cfg,
+            "query",
+            fused.to_vec(),
+            &ChunkWinners::new(),
+            extras,
+            reranker,
+        )
+        .expect("rerank")
+    };
+    let outcome = match cfg.latency_budget_ms {
+        0 => run(&SlowMock),
+        _ => run(&MockReranker::new()),
+    };
+    match outcome {
+        RerankOutcome::Reordered(got, _) => ("reordered", got),
+        RerankOutcome::FailOpen(got) => ("fail-open", got),
+        RerankOutcome::OverBudget(got) => ("over-budget", got),
+        RerankOutcome::Disable(got) => ("disable", got),
+    }
+}
+
+#[test]
+fn a_fused_list_of_zero_or_one_note_is_still_reranked_with_its_extras() {
+    let cfg = rerank_cfg(50, u64::MAX);
+    for mode in [ExtraMode::Substitute, ExtraMode::Additive] {
+        let extras = [proposal(mode, &["notes/x.md", "notes/y.md"])];
+        assert_eq!(
+            outcome(&[], &extras, &cfg),
+            ("reordered", paths(&["notes/y.md", "notes/x.md"])),
+            "{mode:?}"
+        );
+        assert_eq!(
+            outcome(&paths(&["notes/p0.md"]), &extras, &cfg),
+            ("reordered", paths(&["notes/y.md", "notes/p0.md", "notes/x.md"])),
+            "{mode:?}"
+        );
+        let lone = [proposal(mode, &["notes/y.md"])];
+        assert_eq!(
+            outcome(&[], &lone, &cfg),
+            ("reordered", paths(&["notes/y.md"])),
+            "{mode:?}"
+        );
+    }
+}
+
+/// With nothing to add, a list of zero or one note keeps its order and its
+/// outcome, and a longer list is scored even when only one slot is.
+#[test]
+fn a_short_list_that_gains_no_extra_fails_open_as_before() {
+    let one = paths(&["notes/p0.md"]);
+    let cfg = rerank_cfg(50, u64::MAX);
+    let duplicate = [proposal(ExtraMode::Additive, &["notes/p0.md"])];
+    for extras in [&[][..], &[proposal(ExtraMode::Substitute, &[])], &duplicate] {
+        assert_eq!(outcome(&one, extras, &cfg), ("fail-open", one.clone()));
+    }
+    assert_eq!(outcome(&[], &[], &cfg), ("fail-open", vec![]));
+    let two = paths(&["notes/p0.md", "notes/p1.md"]);
+    assert_eq!(
+        outcome(&two, &[], &rerank_cfg(1, u64::MAX)),
+        ("reordered", two.clone()),
+        "one slot, two notes"
+    );
+    let extras = [proposal(ExtraMode::Additive, &["notes/y.md"])];
+    assert_eq!(outcome(&one, &extras, &rerank_cfg(0, u64::MAX)), ("fail-open", one));
+}
+
+#[test]
+fn a_sparse_search_that_fails_open_returns_no_extras() {
+    let gone = [proposal(ExtraMode::Substitute, &["notes/gone.md"])];
+    let extras = [proposal(ExtraMode::Substitute, &["notes/y.md"])];
+    for fused in [vec![], paths(&["notes/p0.md"])] {
+        assert_eq!(
+            outcome(&fused, &extras, &rerank_cfg(50, 0)),
+            ("over-budget", fused.clone())
+        );
+    }
+    assert_eq!(
+        outcome(&[], &gone, &rerank_cfg(50, u64::MAX)),
+        ("fail-open", vec![]),
+        "no candidate has text"
+    );
+}
+
+/// The whole pipeline: filtered to sessions, the vector head holds zero or one
+/// of the notes, and the keyword source supplies the rest.
+#[test]
+fn a_filtered_search_serves_its_extras_when_the_vector_head_is_sparse() {
+    for embedded in [0, 1] {
+        let db = limit_index(false);
+        add_note(&db, ANSWER, "session", ANSWER_QUERY);
+        add_note(&db, "notes/embedded.md", "session", "unrelated");
+        let m = mock_embedder();
+        if embedded == 1 {
+            let v = m.embed_one("unrelated").expect("embed");
+            db.upsert_embedding(
+                "notes/embedded.md",
+                EmbeddingKind::Summary,
+                0,
+                "unrelated",
+                &v,
+                m.model_version(),
+                100,
+            )
+            .expect("upsert");
+        }
+        let extra = bm25_extra(10, ExtraMode::Substitute, &[NoteType::Session]);
+        let server = limit_server(db, retrieval_with_bm25(extra)).with_reranker(Arc::new(MockReranker::new()));
+        let handle = server.db_handle();
+        let guard = handle.lock().expect("lock");
+        let run = server
+            .run_configured_pipeline_traced(&guard, ANSWER_QUERY, None, false, Some("session"), None, 10)
+            .expect("pipeline");
+        assert_eq!(run.rerank, RerankRun::Ran);
+        let want = [ANSWER, "notes/embedded.md"];
+        assert_eq!(row_paths(&run), want[..embedded + 1], "{embedded} vector hit(s)");
+    }
+}
